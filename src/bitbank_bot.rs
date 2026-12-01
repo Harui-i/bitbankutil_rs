@@ -6,6 +6,7 @@ use crate::market_event::{
     MarketDepthSnapshot, MarketEvent, MarketEventConversionError, MarketTrade,
 };
 use crate::trading_venue::{NoTradingVenue, TradingVenue};
+use crate::user_event::UserEvent;
 use crate::websocket_handler::run_observed_websocket;
 use crypto_botters::bitbank::BitbankOption;
 use crypto_botters::websocket::WebSocketConfig;
@@ -16,12 +17,13 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use tracing::{Instrument, instrument::WithSubscriber};
 
-/// ボットが受け取る市場データ、またはユーザー定義のイベント。
+/// ボットが受け取る市場データ、ユーザーイベント（Private Stream 相当）、またはユーザー定義のイベント。
 /// 市場データはまずvenueに渡し（復旧経路では `on_market_event_recovering`）、その後で戦略に渡す。
 /// paper tradingでは、この順序により戦略がwatermarkまで確定した注文・残高を参照できる。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BotEvent<C = Infallible> {
     Market(MarketEvent),
+    User(UserEvent),
     Custom(C),
 }
 
@@ -531,6 +533,315 @@ async fn run_bitbank_pair_feed<E>(
     }
 }
 
+async fn run_bitbank_private_feed<E>(
+    source: crate::bitbank_private_stream::PrivateStreamSource,
+    event_tx: BotEventSender<E>,
+) where
+    E: Send + 'static,
+{
+    use crate::bitbank_private_stream::{
+        BitbankPrivateStream, BitbankPrivateStreamError, PrivateStreamUpdate,
+    };
+    use crate::user_event::{UserStreamResyncReason, UserStreamStatus};
+    use std::time::Duration;
+
+    const INITIAL_CONNECT_RETRY: Duration = Duration::from_secs(1);
+    const MAX_CONNECT_RETRY: Duration = Duration::from_secs(30);
+
+    let _lifetime = crate::telemetry::TaskLifetime("private_stream");
+    let mut failures = crate::telemetry::Failures::new("private_stream", "private");
+    let mut connect_delay = INITIAL_CONNECT_RETRY;
+    let mut ever_connected = false;
+    let mut disconnected_reason: Option<UserStreamResyncReason> = None;
+
+    'connect: loop {
+        let mut stream = match BitbankPrivateStream::connect_source(&source).await {
+            Ok(stream) => {
+                connect_delay = INITIAL_CONNECT_RETRY;
+                let status = if let Some(reason) = disconnected_reason.take() {
+                    tracing::info!(
+                        event = "private_stream_state",
+                        state = "reconnected",
+                        reason_code = reason.as_str(),
+                        action = "recommend_rest_resync"
+                    );
+                    UserStreamStatus::Reconnected { reason }
+                } else if ever_connected {
+                    tracing::info!(
+                        event = "private_stream_state",
+                        state = "reconnected",
+                        reason_code = "transport_error",
+                        action = "recommend_rest_resync"
+                    );
+                    UserStreamStatus::Reconnected {
+                        reason: UserStreamResyncReason::TransportError,
+                    }
+                } else {
+                    ever_connected = true;
+                    tracing::info!(event = "private_stream_state", state = "connected");
+                    UserStreamStatus::Connected
+                };
+                if event_tx
+                    .send(BotEvent::User(UserEvent::StreamStatus(status)))
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!(
+                        event = "private_stream_stopped",
+                        reason = "downstream_closed"
+                    );
+                    stream.close();
+                    break 'connect;
+                }
+                stream
+            }
+            Err(error) if error.is_retryable_connect() => {
+                let reason_code = error.reason_code();
+                if failures.record_for("connect", reason_code) {
+                    tracing::warn!(
+                        event = "private_stream_connect_failed",
+                        reason_code,
+                        http_status = error.http_status(),
+                        exchange_code = error.exchange_code(),
+                        retry_delay_ms = connect_delay.as_millis() as u64,
+                        failure_count = failures.total,
+                        suppressed_count = failures.suppressed,
+                        action = "retry_connect"
+                    );
+                }
+                if disconnected_reason.is_none() {
+                    disconnected_reason = Some(UserStreamResyncReason::TransportError);
+                    if event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::Disconnected {
+                                reason: UserStreamResyncReason::TransportError,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!(
+                            event = "private_stream_stopped",
+                            reason = "downstream_closed"
+                        );
+                        break 'connect;
+                    }
+                }
+                tokio::time::sleep(connect_delay).await;
+                connect_delay = (connect_delay * 2).min(MAX_CONNECT_RETRY);
+                continue 'connect;
+            }
+            Err(error) => {
+                let reason = match error {
+                    BitbankPrivateStreamError::ChannelAndToken { .. }
+                    | BitbankPrivateStreamError::HttpStatus(401 | 403) => {
+                        UserStreamResyncReason::AuthFailed
+                    }
+                    BitbankPrivateStreamError::InvalidResponse
+                    | BitbankPrivateStreamError::InvalidEvent => {
+                        UserStreamResyncReason::DecodeFailed
+                    }
+                    _ => UserStreamResyncReason::StreamClosed,
+                };
+                tracing::error!(
+                    event = "private_stream_terminated",
+                    reason_code = error.reason_code(),
+                    http_status = error.http_status(),
+                    exchange_code = error.exchange_code(),
+                    action = "stop_private_stream"
+                );
+                let _ = event_tx
+                    .send(BotEvent::User(UserEvent::StreamStatus(
+                        UserStreamStatus::Disconnected { reason },
+                    )))
+                    .await;
+                break 'connect;
+            }
+        };
+
+        if let Some(failure_count) = failures.recover("connect") {
+            tracing::info!(
+                event = "private_stream_recovered",
+                stage = "connect",
+                failure_count
+            );
+        }
+
+        loop {
+            match stream.next_update().await {
+                Ok(PrivateStreamUpdate::Recovered { reason }) => {
+                    tracing::info!(
+                        event = "private_stream_state",
+                        state = "reconnected",
+                        reason_code = reason.as_str(),
+                        action = "recommend_rest_resync"
+                    );
+                    if event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::Reconnected { reason },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!(
+                            event = "private_stream_stopped",
+                            reason = "downstream_closed"
+                        );
+                        stream.close();
+                        break 'connect;
+                    }
+                }
+                Ok(PrivateStreamUpdate::Event(raw)) => {
+                    let received = crate::execution_recording::timestamp_ms() as i64;
+                    match UserEvent::try_from_bitbank_private(&raw) {
+                        Ok(Some(user_event)) => {
+                            if let Some(failure_count) = failures.recover("event") {
+                                tracing::info!(
+                                    event = "private_stream_recovered",
+                                    stage = "event",
+                                    failure_count
+                                );
+                            }
+                            if event_tx
+                                .send_at(received, BotEvent::User(user_event))
+                                .await
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    event = "private_stream_stopped",
+                                    reason = "downstream_closed"
+                                );
+                                stream.close();
+                                break 'connect;
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::debug!(event = "private_stream_event_ignored");
+                        }
+                        Err(error) => {
+                            let reason_code = error.reason_code();
+                            if failures.record_for("event", reason_code) {
+                                tracing::warn!(
+                                    event = "private_stream_conversion_failed",
+                                    reason_code,
+                                    field = error.field(),
+                                    action = "drop_event_recommend_resync",
+                                    failure_count = failures.total,
+                                    suppressed_count = failures.suppressed
+                                );
+                            }
+                            if event_tx
+                                .send_at(
+                                    received,
+                                    BotEvent::User(UserEvent::StreamStatus(
+                                        UserStreamStatus::EventDropped {
+                                            reason: UserStreamResyncReason::ConversionFailed,
+                                        },
+                                    )),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    event = "private_stream_stopped",
+                                    reason = "downstream_closed"
+                                );
+                                stream.close();
+                                break 'connect;
+                            }
+                        }
+                    }
+                }
+                Err(BitbankPrivateStreamError::InvalidEvent) => {
+                    if failures.record_for("event", "invalid_event") {
+                        tracing::warn!(
+                            event = "private_stream_decode_failed",
+                            reason_code = "invalid_event",
+                            action = "drop_event_recommend_resync",
+                            failure_count = failures.total,
+                            suppressed_count = failures.suppressed
+                        );
+                    }
+                    if event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::EventDropped {
+                                reason: UserStreamResyncReason::DecodeFailed,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!(
+                            event = "private_stream_stopped",
+                            reason = "downstream_closed"
+                        );
+                        stream.close();
+                        break 'connect;
+                    }
+                }
+                Err(BitbankPrivateStreamError::InvalidResponse) => {
+                    if failures.record_for("subscribe", "invalid_response") {
+                        tracing::warn!(
+                            event = "private_stream_decode_failed",
+                            reason_code = "invalid_response",
+                            action = "reconnect_recommend_resync",
+                            failure_count = failures.total,
+                            suppressed_count = failures.suppressed
+                        );
+                    }
+                    stream.close();
+                    disconnected_reason = Some(UserStreamResyncReason::DecodeFailed);
+                    if event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::EventDropped {
+                                reason: UserStreamResyncReason::DecodeFailed,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!(
+                            event = "private_stream_stopped",
+                            reason = "downstream_closed"
+                        );
+                        break 'connect;
+                    }
+                    tokio::time::sleep(connect_delay).await;
+                    connect_delay = (connect_delay * 2).min(MAX_CONNECT_RETRY);
+                    continue 'connect;
+                }
+                Err(error) => {
+                    let reason = match error {
+                        BitbankPrivateStreamError::ChannelAndToken { .. }
+                        | BitbankPrivateStreamError::HttpStatus(401 | 403) => {
+                            UserStreamResyncReason::AuthFailed
+                        }
+                        BitbankPrivateStreamError::Transport
+                        | BitbankPrivateStreamError::HttpStatus(_) => {
+                            UserStreamResyncReason::TransportError
+                        }
+                        _ => UserStreamResyncReason::StreamClosed,
+                    };
+                    tracing::error!(
+                        event = "private_stream_terminated",
+                        reason_code = error.reason_code(),
+                        http_status = error.http_status(),
+                        exchange_code = error.exchange_code(),
+                        action = "stop_private_stream"
+                    );
+                    stream.close();
+                    let _ = event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::Disconnected { reason },
+                        )))
+                        .await;
+                    break 'connect;
+                }
+            }
+        }
+    }
+}
+
 fn duplicate_bitbank_options(options: &[BitbankOption]) -> Vec<BitbankOption> {
     options
         .iter()
@@ -566,6 +877,7 @@ where
     buffer_size: usize,
     stale_after: std::time::Duration,
     run_metadata: crate::telemetry::RunMetadata,
+    user_events: bool,
     venue: V,
 }
 
@@ -584,8 +896,19 @@ where
             buffer_size: 128,
             stale_after: std::time::Duration::from_secs(30),
             run_metadata: Default::default(),
+            user_events: false,
             venue,
         }
+    }
+
+    /// Private Stream 相当のユーザーイベント（`BotEvent::User`）の配信を有効にする。
+    ///
+    /// live trading（[`crate::trading_venue::BitbankTradingVenue`]）では
+    /// `BitbankPrivateStream` を購読して配送し、paper trading（[`crate::paper_execution::PaperTradingVenue`]）では
+    /// 注文受付・約定・取消・残高変化を `PaperLatencyConfig::notification_ms` に従って模擬配信する。
+    pub fn with_user_events(mut self) -> Self {
+        self.user_events = true;
+        self
     }
 
     /// Non-sensitive application identity propagated to all runtime tasks.
@@ -640,13 +963,18 @@ where
             runtime_id = crate::telemetry::next_id(), mode = self.venue.mode(),
             strategy_type = std::any::type_name::<S>(), venue_type = std::any::type_name::<V>());
         let _entered = runtime_span.enter();
-        if self.pairs.is_empty() {
+        if self.user_events {
+            self.venue.enable_user_events();
+        }
+        let user_events_enabled = self.venue.user_events_enabled();
+        if self.pairs.is_empty() && !user_events_enabled {
             warn!(event = "bot_no_subscriptions");
         }
 
         tracing::info!(event = "bot_configured", library_version = env!("CARGO_PKG_VERSION"),
             subscriptions = ?self.pairs.iter().take(32).map(|p| crate::telemetry::safe(p)).collect::<Vec<_>>(),
             subscription_count = self.pairs.len(), subscriptions_truncated = self.pairs.len() > 32,
+            user_events_enabled,
             buffer_capacity = self.buffer_size, feed_stale_after_ms = self.stale_after.as_millis() as u64);
         if self.buffer_size == 0 {
             tracing::error!(
@@ -657,6 +985,18 @@ where
             );
         }
         let simulation = self.venue.simulation_config().is_some();
+        let private_stream_source = if !simulation && user_events_enabled {
+            self.venue.bitbank_private_stream_source()
+        } else {
+            None
+        };
+        if !simulation && self.user_events && private_stream_source.is_none() {
+            warn!(
+                event = "private_stream_unavailable",
+                mode = self.venue.mode(),
+                reason_code = "venue_does_not_support_private_stream"
+            );
+        }
         let (raw_tx, raw_rx) = mpsc::channel(self.buffer_size);
         let input_failed = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let actor = if simulation {
@@ -672,6 +1012,16 @@ where
         };
         let event_tx = actor.event_sender();
         let mut feed_handles = Vec::new();
+
+        if let Some(source) = private_stream_source {
+            let tx = event_tx.clone();
+            let handle = tokio::spawn(
+                run_bitbank_private_feed(source, tx)
+                    .in_current_span()
+                    .with_current_subscriber(),
+            );
+            feed_handles.push(handle);
+        }
 
         for pair in self.pairs {
             let pair_options = duplicate_bitbank_options(&self.default_options);
@@ -876,6 +1226,7 @@ mod tests {
             }
             ctx.venue().calls.lock().unwrap().push(match event {
                 BotEvent::Market(_) => "market",
+                BotEvent::User(_) => "user",
                 BotEvent::Custom(()) => "custom",
             });
             ctx.venue().account_snapshot("btc_jpy").await.unwrap();
@@ -1329,6 +1680,219 @@ mod tests {
         assert_eq!(pair, "btc_jpy");
         assert_eq!(ticker.last, "100");
     }
+
+    #[tokio::test]
+    async fn live_private_stream_delivers_user_events_reconnects_and_drops_without_leaking_secrets()
+    {
+        use crate::bitbank_private::http_tests::serve;
+        use crate::telemetry::tests::Capture;
+        use crate::trading_venue::BitbankTradingVenue;
+        use crate::user_event::{OrderStatus, UserStreamResyncReason, UserStreamStatus};
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+
+        struct UserCollector(mpsc::UnboundedSender<UserEvent>);
+        impl BotStrategy<BitbankTradingVenue> for UserCollector {
+            type CustomEvent = Infallible;
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                ctx: &BotContext<Self::CustomEvent, BitbankTradingVenue>,
+            ) -> Result<(), Self::Error> {
+                // 戦略用の view からは Private Stream を再有効化・直接参照できない。
+                assert!(!ctx.venue().user_events_enabled());
+                assert!(ctx.venue().bitbank_private_stream_source().is_none());
+                if let BotEvent::User(user_event) = event {
+                    let _ = self.0.send(user_event);
+                }
+                Ok(())
+            }
+        }
+
+        let auth_first = r#"{"success":1,"data":{"pubnub_channel":"secret-channel-a","pubnub_token":"secret-token-1"}}"#;
+        let auth_second = r#"{"success":1,"data":{"pubnub_channel":"secret-channel-b","pubnub_token":"secret-token-2"}}"#;
+        let (private_api, auth_server) = serve([
+            ("GET /v1/user/subscribe HTTP/1.1", None, auth_first),
+            ("GET /v1/user/subscribe HTTP/1.1", None, auth_second),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let pubnub_server = std::thread::spawn(move || {
+            let empty = r#"{"t":{"t":"100","r":1},"m":[]}"#;
+            let first_batch = r#"{
+                "t":{"t":"101","r":1},
+                "m":[
+                    {"d":{"method":"unknown_secret_method","params":{"secret":"secret-payload-1"}}},
+                    {"d":{"method":"spot_order_new","params":[{"order_id":7,"pair":"btc_jpy","side":"buy","type":"limit","start_amount":"0.1","remaining_amount":"0.1","executed_amount":"0","price":"5000000","average_price":"0","post_only":true,"user_cancelable":true,"status":"UNFILLED","ordered_at":1710000000000}]}},
+                    {"d":{"method":"spot_order","params":[{"order_id":7,"pair":"btc_jpy","side":"buy","type":"limit","start_amount":"0.1","remaining_amount":"0.1","executed_amount":"0","price":"5000000","average_price":"0","user_cancelable":true,"status":"SECRET_BAD_STATUS","ordered_at":1710000000000}]}},
+                    {"d":{"method":"margin_payable_update","params":[{"amount":"100"}]}}
+                ]
+            }"#;
+            let second_batch = r#"{
+                "t":{"t":"200","r":2},
+                "m":[
+                    {"d":{"method":"asset_update","params":[{"asset":"jpy","amountPrecision":0,"freeAmount":"500000","lockedAmount":"500000","onhandAmount":"1000000","withdrawingAmount":"0"}]}}
+                ]
+            }"#;
+            let responses = [
+                (200, empty),
+                (200, first_batch),
+                (403, ""),
+                (200, empty),
+                (200, second_batch),
+            ];
+            for (status, body) in responses {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                for line in reader.by_ref().lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            // 後続のロングポーリングはクライアント停止まで保持して接続エラーを起こさない。
+            if let Ok((socket, _)) = listener.accept() {
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(socket);
+                let _ = reader.read_line(&mut String::new());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.subscriber());
+        let venue = BitbankTradingVenue::new(private_api).with_private_stream_endpoint(endpoint);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runtime = BitbankBotBuilder::new(UserCollector(tx), venue)
+            .with_user_events()
+            .spawn();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while received.len() < 6 {
+                received.push(rx.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+
+        runtime.shutdown().await.unwrap();
+        auth_server.join().unwrap();
+        pubnub_server.join().unwrap();
+
+        assert_eq!(
+            received[0],
+            UserEvent::StreamStatus(UserStreamStatus::Connected)
+        );
+        assert_eq!(
+            received[1],
+            UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                reason: UserStreamResyncReason::DecodeFailed
+            })
+        );
+        assert!(matches!(
+            &received[2],
+            UserEvent::OrderNew(orders) if orders[0].order_id == OrderId(7) && orders[0].status == OrderStatus::Unfilled
+        ));
+        assert_eq!(
+            received[3],
+            UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                reason: UserStreamResyncReason::ConversionFailed
+            })
+        );
+        assert_eq!(
+            received[4],
+            UserEvent::StreamStatus(UserStreamStatus::Reconnected {
+                reason: UserStreamResyncReason::ChannelChanged
+            })
+        );
+        assert!(matches!(
+            &received[5],
+            UserEvent::BalanceUpdated(balances) if balances[0].asset == "jpy" && balances[0].free_amount == literal("500000")
+        ));
+
+        let logs = capture.text();
+        for secret in [
+            "secret-channel-a",
+            "secret-channel-b",
+            "secret-token-1",
+            "secret-token-2",
+            "secret-payload-1",
+            "SECRET_BAD_STATUS",
+        ] {
+            assert!(!logs.contains(secret), "secret leaked into logs: {secret}");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_private_stream_reports_auth_failure_and_stops_cleanly() {
+        use crate::bitbank_private::http_tests::serve;
+        use crate::telemetry::tests::Capture;
+        use crate::trading_venue::BitbankTradingVenue;
+        use crate::user_event::{UserStreamResyncReason, UserStreamStatus};
+        use std::time::Duration;
+
+        struct UserCollector(mpsc::UnboundedSender<UserEvent>);
+        impl BotStrategy<BitbankTradingVenue> for UserCollector {
+            type CustomEvent = Infallible;
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                _ctx: &BotContext<Self::CustomEvent, BitbankTradingVenue>,
+            ) -> Result<(), Self::Error> {
+                if let BotEvent::User(user_event) = event {
+                    let _ = self.0.send(user_event);
+                }
+                Ok(())
+            }
+        }
+
+        let (private_api, auth_server) = serve([(
+            "GET /v1/user/subscribe HTTP/1.1",
+            None,
+            r#"{"success":0,"data":{"code":20001}}"#,
+        )]);
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.subscriber());
+        let venue = BitbankTradingVenue::new(private_api).with_private_stream();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runtime = BitbankBotBuilder::new(UserCollector(tx), venue).spawn();
+
+        let status = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status,
+            UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                reason: UserStreamResyncReason::AuthFailed
+            })
+        );
+        runtime.shutdown().await.unwrap();
+        auth_server.join().unwrap();
+
+        let events = capture.events();
+        assert!(events.iter().any(|e| {
+            e["fields"]["event"] == "private_stream_terminated"
+                && e["fields"]["reason_code"] == "channel_and_token_failed"
+                && e["fields"]["exchange_code"] == 20001
+        }));
+    }
 }
 
 /// 記録セッション内の入力を識別するセッションIDとsequence。
@@ -1502,16 +2066,57 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             .min()
             .map(|t| self.last_time.map_or(t, |now| now.max(t)))
     }
+    pub(crate) fn drain_venue_user_events(
+        &mut self,
+        recovery: bool,
+    ) -> Result<(), BotRunError<S::Error>> {
+        let events = self.venue.drain_user_events();
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.ensure_delivery_capacity(events.len())?;
+        let recorder = self.venue.recorder();
+        for (received_at_ms, user_event) in events {
+            if let Some(recorder) = &recorder {
+                let context = crate::execution_recording::RecordingContext {
+                    event_time_ms: self.last_time.or(Some(received_at_ms)),
+                    ..Default::default()
+                };
+                crate::execution_recording::sync_scope(context, || {
+                    recorder.record_lazy("input_registered", || {
+                        serde_json::json!({
+                            "received_at_ms": received_at_ms,
+                            "input_id": Option::<InputId>::None,
+                            "market_event_id": Option::<u64>::None,
+                            "user_event": true
+                        })
+                    })
+                });
+            }
+            self.delivery.push_back(QueuedEvent {
+                source_span: tracing::Span::current(),
+                received_at_ms,
+                event: BotEvent::User(user_event),
+                input_id: None,
+                market_id: None,
+                derived: false,
+                recovery,
+            });
+        }
+        Ok(())
+    }
     /// 現時刻で戦略をpollし、模擬注文待ちの場合だけ呼出元へ制御を戻す。
     /// 通常のasync処理は従来どおり時刻を固定して完了を待つ。
     pub async fn poll_replay(&mut self) -> Result<(), BotRunError<S::Error>> {
         self.venue.set_replay_driver(true);
+        self.drain_venue_user_events(false)?;
         if self.active.is_none() && self.delivery.is_empty() {
             return Ok(());
         }
         let waker = std::task::Waker::from(std::sync::Arc::new(RunnerWake(self.wake.clone())));
         self.venue.set_replay_waker(Some(waker.clone()));
         loop {
+            self.drain_venue_user_events(false)?;
             self.start_handler(true)?;
             if self.active.is_none() {
                 return Ok(());
@@ -1550,6 +2155,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         self.venue
             .process_internal_events(time)
             .map_err(BotRunError::Venue)?;
+        self.drain_venue_user_events(recovery)?;
         if self.next_scheduled_time().is_some_and(|t| t <= time) {
             self.enqueue_next_scheduled(recovery)?;
         }
@@ -1663,6 +2269,9 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             derived,
             recovery,
         });
+        if !self.simulation_mode {
+            self.drain_venue_user_events(recovery)?;
+        }
         Ok(())
     }
     /// シミュレータで適用済みの市場情報を、元の受信時刻で配送する。
@@ -1739,6 +2348,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         let waker = std::task::Waker::from(std::sync::Arc::new(RunnerWake(self.wake.clone())));
         self.venue.set_replay_waker(Some(waker.clone()));
         loop {
+            self.drain_venue_user_events(true)?;
             self.start_handler(false)?;
             if self.active.is_none() {
                 return Ok(());
@@ -1771,11 +2381,13 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                 self.venue
                     .process_internal_events(t)
                     .map_err(BotRunError::Venue)?;
+                self.drain_venue_user_events(false)?;
                 self.poll_replay().await?;
             }
             return Ok(());
         }
         loop {
+            self.drain_venue_user_events(false)?;
             self.start_handler(false)?;
             if self.active.is_none() {
                 return Ok(());
@@ -1866,6 +2478,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                 transactions.last().map(|t| t.executed_at)
             }
             BotEvent::Market(MarketEvent::CircuitBreakInfo { info, .. }) => info.timestamp.as_i64(),
+            BotEvent::User(user) => user.event_time_ms(),
             BotEvent::Custom(_) => None,
         };
         let (event_type, pair) = match &entry.event {
@@ -1881,6 +2494,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             BotEvent::Market(MarketEvent::CircuitBreakInfo { pair, .. }) => {
                 ("circuit_break_info", Some(crate::telemetry::safe(pair)))
             }
+            BotEvent::User(user) => (user.event_type(), user.pair().map(crate::telemetry::safe)),
             BotEvent::Custom(_) => ("custom", None),
         };
         let decision_span = tracing::info_span!(
@@ -1895,10 +2509,10 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             async move {
                 let _close = close;
                 if let Some(r) = recorder {
-                    let kind = if matches!(entry.event, BotEvent::Market(_)) {
-                        "market_event"
-                    } else {
-                        "custom_event"
+                    let kind = match &entry.event {
+                        BotEvent::Market(_) => "market_event",
+                        BotEvent::User(_) => "user_event",
+                        BotEvent::Custom(_) => "custom_event",
                     };
                     let event_type = match &entry.event {
                         BotEvent::Market(MarketEvent::Ticker { .. }) => "ticker",
@@ -1907,6 +2521,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                         BotEvent::Market(MarketEvent::CircuitBreakInfo { .. }) => {
                             "circuit_break_info"
                         }
+                        BotEvent::User(user) => user.event_type(),
                         BotEvent::Custom(_) => "custom",
                     };
                     r.record_lazy(kind, || {

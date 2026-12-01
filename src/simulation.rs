@@ -84,6 +84,8 @@ impl<S: BotStrategy<V>, V: TradingVenue> ReplayRuntime for BotRunner<S, V> {
     fn process_internal_events(&mut self, time: i64) -> Result<(), String> {
         self.venue()
             .process_internal_events(time)
+            .map_err(|e| format!("{e:?}"))?;
+        self.drain_venue_user_events(true)
             .map_err(|e| format!("{e:?}"))
     }
     fn advance_time(&mut self, time: i64) -> Result<(), String> {

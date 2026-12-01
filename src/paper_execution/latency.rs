@@ -73,6 +73,9 @@ enum Internal {
         id: u64,
         snapshot: AccountSnapshot,
     },
+    UserNotify {
+        events: Vec<UserEvent>,
+    },
 }
 
 #[derive(Debug)]
@@ -171,6 +174,9 @@ pub(super) struct State {
     completed: VecDeque<Completion>,
     /// ローカル口座は取引所の状態遷移の一貫したprefixを通知する。
     publication_floor: i64,
+    user_events_enabled: bool,
+    user_notification_floor: i64,
+    ready_user_events: VecDeque<(i64, UserEvent)>,
     waker: Option<Waker>,
     worker_running: bool,
     managed_replay: bool,
@@ -190,11 +196,26 @@ impl State {
             operations: BTreeMap::new(),
             completed: VecDeque::new(),
             publication_floor: i64::MIN,
+            user_events_enabled: false,
+            user_notification_floor: i64::MIN,
+            ready_user_events: VecDeque::new(),
             waker: None,
             worker_running: false,
             managed_replay: false,
             notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+    fn pending_notification_count(&self) -> usize {
+        self.events
+            .values()
+            .filter(|v| {
+                matches!(
+                    v.event,
+                    Internal::Publish { .. } | Internal::UserNotify { .. }
+                )
+            })
+            .count()
+            + self.ready_user_events.len()
     }
     fn settlement_status(&self, engine: &PaperExecutionEngine) -> PaperSettlementStatus {
         let mut status = engine.settlement_status();
@@ -205,12 +226,7 @@ impl State {
             .values()
             .map(PendingOperation::json)
             .collect();
-        status.pending_operations = self.operations.len()
-            + self
-                .events
-                .values()
-                .filter(|v| matches!(v.event, Internal::Publish { .. }))
-                .count();
+        status.pending_operations = self.operations.len() + self.pending_notification_count();
         status.unsettled |= status.pending_operations > 0;
         status
     }
@@ -281,6 +297,52 @@ impl State {
             self.publish(engine, at, 0)
         }
     }
+    fn enqueue_user_events(
+        &mut self,
+        engine: &PaperExecutionEngine,
+        now: i64,
+        events: Vec<UserEvent>,
+        defer_to_queue: bool,
+    ) -> Result<(), TradingVenueError> {
+        if !self.user_events_enabled || events.is_empty() {
+            return Ok(());
+        }
+        let at = add(now, self.latency.notification_ms)?.max(self.user_notification_floor);
+        self.user_notification_floor = at;
+        if !defer_to_queue
+            && at <= now
+            && !self
+                .events
+                .values()
+                .any(|v| matches!(v.event, Internal::UserNotify { .. }))
+        {
+            self.deliver_user_events(engine, now, events);
+            Ok(())
+        } else {
+            self.enqueue(at, Internal::UserNotify { events })
+        }
+    }
+    fn deliver_user_events(
+        &mut self,
+        engine: &PaperExecutionEngine,
+        local_ms: i64,
+        events: Vec<UserEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            record(
+                engine,
+                "paper_user_event",
+                || serde_json::json!({"local_ms": local_ms, "event": event}),
+            );
+            self.ready_user_events.push_back((local_ms, event));
+        }
+        if let Some(w) = &self.waker {
+            w.wake_by_ref();
+        }
+    }
 }
 
 fn snapshot(engine: &PaperExecutionEngine) -> AccountSnapshot {
@@ -328,10 +390,14 @@ fn settle_simulation(
         return Ok(());
     }
     let before = e.has_due_settlement(through).then(|| snapshot(e));
-    e.advance_trade_watermark(through)
+    let (_, user_events) = e
+        .advance_trade_watermark_with_user_events(through, s.user_events_enabled)
         .map_err(TradingVenueError::Paper)?;
     if before.is_some_and(|before| snapshot(e) != before) {
         s.publish_market(e, local)?;
+    }
+    if !user_events.is_empty() {
+        s.enqueue_user_events(e, local, user_events, false)?;
     }
     Ok(())
 }
@@ -468,8 +534,21 @@ impl PaperTradingVenue {
         self.state.lock().unwrap().latency
     }
 
+    /// Private Stream 相当の模擬ユーザーイベント（`BotEvent::User`）の push 配信を有効にする。
+    ///
+    /// 注文受付・約定・取消・残高変化が `PaperLatencyConfig::notification_ms` に従って
+    /// `BotRunner` / `BitbankBotBuilder` 経由で戦略へ配送される。
+    /// 戦略用の `strategy_view()` から呼んでも効果はない。
+    pub fn with_user_events(self) -> Self {
+        if self.execution_access {
+            self.state.lock().unwrap().user_events_enabled = true;
+        }
+        self
+    }
+
     /// 応答・通知で既知となった口座キャッシュ。REST照会とは別の読み出し。
     /// 照会結果をこのキャッシュへ書き戻さず、古い応答による巻き戻しを防ぐ。
+    /// live trading と共通の push 型通知を受け取る場合は [`Self::with_user_events`] を使用する。
     pub fn known_account_snapshot(&self) -> AccountSnapshot {
         self.state.lock().unwrap().local.clone()
     }
@@ -504,12 +583,15 @@ impl PaperTradingVenue {
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
             let before = e.has_due_settlement(through_ms).then(|| snapshot(&e));
-            let events = e
-                .advance_trade_watermark(through_ms)
+            let (events, user_events) = e
+                .advance_trade_watermark_with_user_events(through_ms, s.user_events_enabled)
                 .map_err(TradingVenueError::Paper)?;
             let now = local_now(&e)?;
             if before.is_some_and(|before| snapshot(&e) != before) {
                 s.publish_market(&e, now)?;
+            }
+            if !user_events.is_empty() {
+                s.enqueue_user_events(&e, now, user_events, false)?;
             }
             events
         };
@@ -743,10 +825,26 @@ impl TradingVenue for PaperTradingVenue {
             return false;
         }
         let s = self.state.lock().unwrap();
-        !s.operations.is_empty()
-            || s.events
-                .values()
-                .any(|v| matches!(v.event, Internal::Publish { .. }))
+        !s.operations.is_empty() || s.pending_notification_count() > 0
+    }
+    fn user_events_enabled(&self) -> bool {
+        self.execution_access && self.state.lock().unwrap().user_events_enabled
+    }
+    fn enable_user_events(&self) {
+        if self.execution_access {
+            self.state.lock().unwrap().user_events_enabled = true;
+        }
+    }
+    fn drain_user_events(&self) -> Vec<(i64, UserEvent)> {
+        if !self.execution_access {
+            return Vec::new();
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .ready_user_events
+            .drain(..)
+            .collect()
     }
     fn paper_settlement_status(&self) -> Option<PaperSettlementStatus> {
         if !self.execution_access {
@@ -775,11 +873,7 @@ impl TradingVenue for PaperTradingVenue {
         engine.record_queue(force);
         record(&engine, "paper_settlement", || {
             let mut data = engine.settlement_record_data();
-            let pending = s.operations.len()
-                + s.events
-                    .values()
-                    .filter(|v| matches!(v.event, Internal::Publish { .. }))
-                    .count();
+            let pending = s.operations.len() + s.pending_notification_count();
             data["latency_model"] = serde_json::json!(s.latency);
             data["simulation"] = serde_json::json!(s.simulation_active.then_some(s.simulation));
             data["pending_operations"] = serde_json::json!(pending);
@@ -902,13 +996,22 @@ impl PaperTradingVenue {
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
             // 受信した約定を登録してから、自動確定の直前にだけ口座を取得する。
             let mut before = None;
-            e.apply_market_before_settlement(event, received_at_ms, |engine, boundary| {
-                before = engine
-                    .has_due_settlement(boundary)
-                    .then(|| snapshot(engine));
-            });
+            let (_, user_events) = e.apply_market_before_settlement_with_user_events(
+                event,
+                received_at_ms,
+                s.user_events_enabled,
+                |engine, boundary| {
+                    before = engine
+                        .has_due_settlement(boundary)
+                        .then(|| snapshot(engine));
+                },
+            );
+            let now = local_now(&e)?;
             if before.is_some_and(|before| snapshot(&e) != before) {
-                s.publish_market(&e, local_now(&e)?)?;
+                s.publish_market(&e, now)?;
+            }
+            if !user_events.is_empty() {
+                s.enqueue_user_events(&e, now, user_events, false)?;
             }
         }
         self.drive_now()
@@ -953,7 +1056,13 @@ fn process_events(
                     response_at,
                     reply,
                 } => {
-                    let result = e.place_order(order).map_err(TradingVenueError::Paper);
+                    let (result, user_events) = match e
+                        .place_order_with_user_events(order, s.user_events_enabled)
+                        .map_err(TradingVenueError::Paper)
+                    {
+                        Ok((placed, events)) => (Ok(placed), events),
+                        Err(err) => (Err(err), Vec::new()),
+                    };
                     let accepted_id = result.as_ref().ok().and_then(|v| v.order_id);
                     if let Some(PendingOperation::Place { accepted, .. }) =
                         s.operations.get_mut(&id)
@@ -969,6 +1078,7 @@ fn process_events(
                         response_at.max(add(executed, s.latency.placement.response_ms)?);
                     if result.is_ok() {
                         s.publish(e, response_at, id)?;
+                        s.enqueue_user_events(e, executed, user_events, true)?;
                     }
                     s.enqueue(response_at, Internal::PlaceResponse { id, result, reply })?;
                 }
@@ -1025,6 +1135,9 @@ fn process_events(
                         "paper_local_state",
                         || serde_json::json!({"operation_id":id,"local_ms":executed,"scheduled_local_ms":at,"account":s.local}),
                     );
+                }
+                Internal::UserNotify { events } => {
+                    s.deliver_user_events(e, executed, events);
                 }
             }
             Ok(())

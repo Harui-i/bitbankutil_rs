@@ -87,9 +87,12 @@ spanはINFOで有効になります。JSON出力では `spans` 配列で親子�
 | `venue_http_request_started`, `venue_http_request_finished` | DEBUG: HTTPリクエスト全体 | venue_request_id, attempts, stage, success, timeout, elapsed_us |
 | `venue_http_attempt_started`, `venue_http_attempt_finished` | DEBUG: 通常通信、WARN: 通信失敗/取引所エラー | venue_request_id, attempt, stage, http_status, exchange_code, timeout, will_retry, elapsed_us |
 | `response_unknown_fields`, `response_failed`, `response_decode_failed` | WARN/ERROR: 応答の互換性・変換・通信エラー | api, count, fields（最大8件）, truncated, stage, timeout, reason_code, field |
-| `bot_configured`, `bot_started`, `bot_stopped`, `bot_failed` | INFO: 設定・起動終了、ERROR: 実行失敗 | mode, strategy_type, subscriptions（最大32件）, buffer_capacity, requested, stage, reason_code, action, pending_* |
+| `bot_configured`, `bot_started`, `bot_stopped`, `bot_failed` | INFO: 設定・起動終了、ERROR: 実行失敗 | mode, strategy_type, subscriptions（最大32件）, user_events_enabled, buffer_capacity, requested, stage, reason_code, action, pending_* |
 | `strategy_started`, `strategy_finished`, `strategy_failed` | DEBUG: 判断処理、ERROR: 戦略失敗 | decision span, success, elapsed_ms |
 | `market_feed_start_failed` | ERROR: 市場フィードの開始失敗 | pair, reason_code（io/tls/http_handshake/protocol/urlなど）, action |
+| `private_stream_state`, `private_stream_recovered`, `private_stream_stopped` | INFO/DEBUG: Private Stream の接続・再接続・復旧・終了 | state, reason_code, stage, failure_count, action |
+| `private_stream_connect_failed`, `private_stream_retrying`, `private_stream_auth_retry`, `private_stream_decode_failed`, `private_stream_conversion_failed`, `private_stream_unavailable` | WARN: 接続再試行・トークン再取得・デコード/変換失敗・未対応 venue | reason_code, http_status, exchange_code, field, retry_delay_ms, failure_count, suppressed_count, action |
+| `private_stream_terminated` | ERROR: 認証失敗等による Private Stream 停止 | reason_code, http_status, exchange_code, action |
 
 | `ws_decode_failed`, `ws_delivery_failed`, `ws_delivery_closed` | WARN: 不正入力・満杯、DEBUG: 受信先終了 | reason |
 | `market_conversion_failed` | WARN: 変換できない入力を破棄 | pair, message_type, error_kind, reason_code, field, side, level_index, transaction_index, transaction_id, event_time_ms, sequence_id, action, failure_count, suppressed_count |

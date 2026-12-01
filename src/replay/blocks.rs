@@ -58,6 +58,7 @@ pub struct BlockCompiler<C, I: Iterator, D> {
     first_id: u64,
     next_id: u64,
     pending_records: usize,
+    private_disconnected: HashSet<usize>,
     ended: bool,
     error: Option<io::Error>,
     failed: bool,
@@ -97,6 +98,7 @@ where
             first_id: 0,
             next_id: 0,
             pending_records: 0,
+            private_disconnected: HashSet::new(),
             ended: false,
             error: None,
             failed: false,
@@ -143,7 +145,37 @@ where
                 sequence: record.sequence,
             });
             let result = match &record.payload {
-                CapturePayload::Message { message } if record.exchange == "bitbank" => {
+                CapturePayload::Connected { .. }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    let status = if self.private_disconnected.contains(&source) {
+                        UserStreamStatus::Reconnected {
+                            reason: UserStreamResyncReason::CaptureGap,
+                        }
+                    } else {
+                        UserStreamStatus::Connected
+                    };
+                    Ok(Some(self.driver.admit_event(
+                        received,
+                        id,
+                        BotEvent::User(UserEvent::StreamStatus(status)),
+                    )))
+                }
+                CapturePayload::Disconnected { .. }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    self.private_disconnected.insert(source);
+                    Ok(Some(self.driver.admit_event(
+                        received,
+                        id,
+                        BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                            reason: UserStreamResyncReason::CaptureGap,
+                        })),
+                    )))
+                }
+                CapturePayload::Message { message }
+                    if record.exchange == "bitbank" && record.stream == "public" =>
+                {
                     decode_bitbank(message).map(|event| {
                         event.map(|(pair, message)| {
                             self.driver.admit_bitbank(
@@ -153,6 +185,15 @@ where
                                 pair,
                                 message,
                             )
+                        })
+                    })
+                }
+                CapturePayload::Message { message }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    decode_bitbank_private(message).map(|event| {
+                        event.map(|event| {
+                            self.driver.admit_event(received, id, BotEvent::User(event))
                         })
                     })
                 }

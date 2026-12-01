@@ -64,6 +64,63 @@ impl fmt::Display for BitbankPrivateStreamError {
 
 impl std::error::Error for BitbankPrivateStreamError {}
 
+impl BitbankPrivateStreamError {
+    pub(crate) fn reason_code(self) -> &'static str {
+        match self {
+            Self::ChannelAndToken { .. } => "channel_and_token_failed",
+            Self::ClientBuild => "client_build_failed",
+            Self::Transport => "transport_failed",
+            Self::HttpStatus(401 | 403) => "http_auth_failed",
+            Self::HttpStatus(408) => "http_timeout",
+            Self::HttpStatus(429) => "http_rate_limited",
+            Self::HttpStatus(500..=599) => "http_server_error",
+            Self::HttpStatus(_) => "http_status_error",
+            Self::InvalidResponse => "invalid_response",
+            Self::InvalidEvent => "invalid_event",
+        }
+    }
+
+    pub(crate) fn exchange_code(self) -> Option<u64> {
+        match self {
+            Self::ChannelAndToken { exchange_code } => exchange_code,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn http_status(self) -> Option<u16> {
+        match self {
+            Self::HttpStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_retryable_connect(self) -> bool {
+        matches!(
+            self,
+            Self::Transport
+                | Self::HttpStatus(408 | 429 | 500..=599)
+                | Self::ChannelAndToken {
+                    exchange_code: None
+                }
+        )
+    }
+}
+
+/// 内部用: live venue から `BitbankPrivateStream` を起動するための購読元。
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PrivateStreamSource {
+    pub(crate) private_api: BitbankPrivateApiClient,
+    pub(crate) pubnub_endpoint: Option<Url>,
+}
+
+pub(crate) enum PrivateStreamUpdate {
+    Event(BitbankPrivateEvent),
+    Recovered {
+        reason: crate::user_event::UserStreamResyncReason,
+    },
+}
+
 /// 1つの bitbank Private Stream の購読。
 ///
 /// `next_event` の呼び出し中にロングポーリングする。受信ループを中断し、
@@ -110,7 +167,7 @@ impl BitbankPrivateStream {
         Self::connect_to(private_api, Url::parse(PUBNUB_ENDPOINT).unwrap()).await
     }
 
-    async fn connect_to(
+    pub(crate) async fn connect_to(
         private_api: &BitbankPrivateApiClient,
         pubnub_endpoint: Url,
     ) -> Result<Self, BitbankPrivateStreamError> {
@@ -131,12 +188,22 @@ impl BitbankPrivateStream {
         };
         match stream.subscribe().await {
             Err(error) if is_auth_error(error) => {
-                stream.refresh_token().await?;
+                let _ = stream.refresh_token().await?;
                 stream.subscribe().await?;
             }
             result => result?,
         }
         Ok(stream)
+    }
+
+    pub(crate) async fn connect_source(
+        source: &PrivateStreamSource,
+    ) -> Result<Self, BitbankPrivateStreamError> {
+        let endpoint = source
+            .pubnub_endpoint
+            .clone()
+            .unwrap_or_else(|| Url::parse(PUBNUB_ENDPOINT).unwrap());
+        Self::connect_to(&source.private_api, endpoint).await
     }
 
     /// 次の通知を待つ。通信断・一時的な HTTP エラー時は最後の位置から再試行する。
@@ -146,19 +213,36 @@ impl BitbankPrivateStream {
     /// 通信断中の通知が PubNub の保持範囲を超えることがある。残高や注文をローカルで
     /// 管理する場合は、必要に応じて REST API で最新の状態と照合する。
     pub async fn next_event(&mut self) -> Result<BitbankPrivateEvent, BitbankPrivateStreamError> {
+        loop {
+            match self.next_update().await? {
+                PrivateStreamUpdate::Event(event) => return Ok(event),
+                PrivateStreamUpdate::Recovered { .. } => continue,
+            }
+        }
+    }
+
+    pub(crate) async fn next_update(
+        &mut self,
+    ) -> Result<PrivateStreamUpdate, BitbankPrivateStreamError> {
         let mut retry_delay = INITIAL_RETRY_DELAY;
         let mut refreshed = false;
+        let mut had_transport_retry = false;
+        let mut had_token_refresh = false;
+        let mut channel_changed = false;
         loop {
             while let Some(message) = self.pending.pop_front() {
                 // PubNub の通常メッセージに bitbank の通知が入る。
                 if message.kind == 0 {
                     return serde_json::from_value(message.payload)
+                        .map(PrivateStreamUpdate::Event)
                         .map_err(|_| BitbankPrivateStreamError::InvalidEvent);
                 }
             }
 
             if self.needs_token {
-                self.refresh_token().await?;
+                let changed = self.refresh_token().await?;
+                had_token_refresh = true;
+                channel_changed |= changed;
                 refreshed = true;
             }
 
@@ -166,14 +250,45 @@ impl BitbankPrivateStream {
                 Ok(()) => {
                     retry_delay = INITIAL_RETRY_DELAY;
                     refreshed = false;
+                    let recovery_reason = if channel_changed {
+                        Some(crate::user_event::UserStreamResyncReason::ChannelChanged)
+                    } else if had_transport_retry {
+                        Some(crate::user_event::UserStreamResyncReason::TransportError)
+                    } else if had_token_refresh {
+                        Some(crate::user_event::UserStreamResyncReason::TokenRefreshed)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = recovery_reason {
+                        return Ok(PrivateStreamUpdate::Recovered { reason });
+                    }
                 }
                 Err(error) if is_auth_error(error) => {
+                    tracing::warn!(
+                        event = "private_stream_auth_retry",
+                        reason_code = error.reason_code(),
+                        http_status = error.http_status(),
+                        already_refreshed = refreshed,
+                        action = if refreshed {
+                            "stop_retry"
+                        } else {
+                            "refresh_token"
+                        }
+                    );
                     self.needs_token = true;
                     if refreshed {
                         return Err(error);
                     }
                 }
                 Err(error) if is_retryable(error) => {
+                    tracing::warn!(
+                        event = "private_stream_retrying",
+                        reason_code = error.reason_code(),
+                        http_status = error.http_status(),
+                        retry_delay_ms = retry_delay.as_millis() as u64,
+                        action = "retry_subscribe"
+                    );
+                    had_transport_retry = true;
                     tokio::time::sleep(retry_delay).await;
                     retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                 }
@@ -187,14 +302,15 @@ impl BitbankPrivateStream {
         drop(self);
     }
 
-    async fn refresh_token(&mut self) -> Result<(), BitbankPrivateStreamError> {
+    async fn refresh_token(&mut self) -> Result<bool, BitbankPrivateStreamError> {
         let credentials = get_credentials(&self.private_api).await?;
-        if credentials.pubnub_channel != self.credentials.pubnub_channel {
+        let changed = credentials.pubnub_channel != self.credentials.pubnub_channel;
+        if changed {
             self.cursor = None;
         }
         self.credentials = credentials;
         self.needs_token = false;
-        Ok(())
+        Ok(changed)
     }
 
     async fn subscribe(&mut self) -> Result<(), BitbankPrivateStreamError> {

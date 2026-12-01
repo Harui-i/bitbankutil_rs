@@ -120,6 +120,7 @@ impl BotStrategy<Venue> for Strategy {
         let n = match event {
             BotEvent::Custom(n) => n,
             BotEvent::Market(_) => 9,
+            BotEvent::User(_) => return Ok(()),
         };
         if n == 0 {
             if self.concurrent {

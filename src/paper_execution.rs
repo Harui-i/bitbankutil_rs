@@ -11,6 +11,7 @@ use crate::{
         AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenue, TradingVenueError,
         TradingVenueFuture,
     },
+    user_event::{OrderStatus, TradeLiquidity, UserEvent, UserOrderUpdate, UserTrade},
 };
 
 /// ローカルUTC Unix msを取引所UTC Unix msへ変換する時計モデル。
@@ -237,6 +238,13 @@ pub enum PaperClock {
     Replay { now_ms: i64 },
 }
 
+#[derive(Debug, Clone)]
+struct PaperOrderMeta {
+    start_amount: Quantity,
+    ordered_at: i64,
+    last_executed_at: Option<i64>,
+}
+
 /// 公開約定の数量を使ってmaker指値注文を執行するエンジン。
 /// 受信済み公開約定をwatermarkで確定し、注文の有効期間内の約定だけを適用する。
 /// 時刻・時計差の制約は `docs/paper-execution.md` を参照。
@@ -261,6 +269,8 @@ pub struct PaperExecutionEngine {
     quote_asset: String,
     balances: BTreeMap<String, BalanceSnapshot>,
     open_orders: BTreeMap<OrderId, OpenOrder>,
+    order_meta: BTreeMap<OrderId, PaperOrderMeta>,
+    next_trade_id: u64,
     event_history: VecDeque<PaperEvent>,
     discarded_events: u64,
     queue_recording_id: u64,
@@ -317,6 +327,8 @@ impl PaperExecutionEngine {
             quote_asset,
             balances,
             open_orders: BTreeMap::new(),
+            order_meta: BTreeMap::new(),
+            next_trade_id: 1,
             event_history: VecDeque::new(),
             discarded_events: 0,
             queue_recording_id: recorder.as_ref().map_or(0, |r| r.next_id()),
@@ -354,6 +366,15 @@ impl PaperExecutionEngine {
         &mut self,
         order: DesiredLimitOrder,
     ) -> Result<PlacedOrder, PaperExecutionError> {
+        self.place_order_with_user_events(order, false)
+            .map(|(placed, _)| placed)
+    }
+
+    pub(super) fn place_order_with_user_events(
+        &mut self,
+        order: DesiredLimitOrder,
+        emit_user_events: bool,
+    ) -> Result<(PlacedOrder, Vec<UserEvent>), PaperExecutionError> {
         if order.pair != self.config.pair {
             let reason = PaperRejectReason::PairMismatch {
                 expected: self.config.pair.clone(),
@@ -474,15 +495,57 @@ impl PaperExecutionEngine {
                 post_only: order.post_only,
             },
         );
+        self.order_meta.insert(
+            order_id,
+            PaperOrderMeta {
+                start_amount: order.amount,
+                ordered_at: self.time_floor,
+                last_executed_at: None,
+            },
+        );
+        let user_events = if emit_user_events {
+            let locked_asset = match order.side {
+                OrderSide::Buy => &self.quote_asset,
+                OrderSide::Sell => &self.base_asset,
+            };
+            vec![
+                UserEvent::OrderNew(vec![UserOrderUpdate {
+                    order_id,
+                    pair: order.pair.clone(),
+                    side: order.side,
+                    order_type: OrderType::Limit,
+                    status: OrderStatus::Unfilled,
+                    start_amount: Some(order.amount),
+                    remaining_amount: Some(order.amount),
+                    executed_amount: Quantity::ZERO,
+                    price: Some(order.price),
+                    average_price: Price::ZERO,
+                    trigger_price: None,
+                    post_only: order.post_only,
+                    user_cancelable: true,
+                    ordered_at: self.time_floor,
+                    executed_at: None,
+                    canceled_at: None,
+                    expire_at: None,
+                    triggered_at: None,
+                }]),
+                UserEvent::BalanceUpdated(vec![self.balances[locked_asset].clone()]),
+            ]
+        } else {
+            Vec::new()
+        };
         self.record_event(PaperEvent::OrderAccepted {
             order_id,
             order: order.clone(),
             effective_after_ms: self.time_floor,
         });
 
-        Ok(PlacedOrder {
-            order_id: Some(order_id),
-        })
+        Ok((
+            PlacedOrder {
+                order_id: Some(order_id),
+            },
+            user_events,
+        ))
     }
 
     /// 取消を即時有効化する。成功は受付を表し、資金解放はwatermark確定後。
@@ -557,20 +620,27 @@ impl PaperExecutionEngine {
         event: &MarketEvent,
         received_local_ms: Option<i64>,
     ) -> Vec<PaperEvent> {
-        self.apply_market_before_settlement(event, received_local_ms, |_, _| {})
+        self.apply_market_before_settlement_with_user_events(
+            event,
+            received_local_ms,
+            false,
+            |_, _| {},
+        )
+        .0
     }
 
-    fn apply_market_before_settlement(
+    fn apply_market_before_settlement_with_user_events(
         &mut self,
         event: &MarketEvent,
         received_local_ms: Option<i64>,
+        emit_user_events: bool,
         before_settlement: impl FnOnce(&Self, i64),
-    ) -> Vec<PaperEvent> {
+    ) -> (Vec<PaperEvent>, Vec<UserEvent>) {
         let received_exchange_ms = match self.exchange_now_ms() {
             Ok(time) => time,
             Err(_) => {
                 self.mark_incomplete("market receipt clock overflow");
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
         };
         let delay_threshold = if let Some(delay) = self.max_trade_delay_ms {
@@ -578,7 +648,7 @@ impl PaperExecutionEngine {
                 Some(time) => Some(time),
                 None => {
                     self.mark_incomplete("trade delay threshold overflow");
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
             }
         } else {
@@ -646,14 +716,16 @@ impl PaperExecutionEngine {
         if let Some(threshold) = delay_threshold {
             let Some(boundary) = threshold.checked_sub(1) else {
                 self.mark_incomplete("trade watermark overflow");
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             };
             if self.watermark_ms.is_none_or(|w| boundary >= w) {
                 before_settlement(self, boundary);
-                return self.advance_trade_watermark(boundary).unwrap_or_default();
+                return self
+                    .advance_trade_watermark_with_user_events(boundary, emit_user_events)
+                    .unwrap_or_default();
             }
         }
-        Vec::new()
+        (Vec::new(), Vec::new())
     }
 
     fn has_due_settlement(&self, through_ms: i64) -> bool {
@@ -671,6 +743,15 @@ impl PaperExecutionEngine {
         &mut self,
         through_ms: i64,
     ) -> Result<Vec<PaperEvent>, PaperExecutionError> {
+        self.advance_trade_watermark_with_user_events(through_ms, false)
+            .map(|(events, _)| events)
+    }
+
+    pub(super) fn advance_trade_watermark_with_user_events(
+        &mut self,
+        through_ms: i64,
+        emit_user_events: bool,
+    ) -> Result<(Vec<PaperEvent>, Vec<UserEvent>), PaperExecutionError> {
         if self.watermark_ms.is_some_and(|w| through_ms < w) {
             return Err(PaperExecutionError::InvalidWatermark);
         }
@@ -678,6 +759,7 @@ impl PaperExecutionEngine {
             return Err(PaperExecutionError::InvalidTradeStream);
         }
         let mut events = Vec::new();
+        let mut user_events = Vec::new();
         while self
             .buffered_trades
             .first_key_value()
@@ -689,9 +771,12 @@ impl PaperExecutionEngine {
                     .plan_allocations(&trade, &self.open_orders, &self.cancel_at);
             let allocations = std::mem::take(&mut plan.fills);
             let mut staged = Vec::new();
+            let mut staged_user_events = Vec::new();
             if !allocations.is_empty() {
                 let mut balances = self.balances.clone();
                 let mut orders = self.open_orders.clone();
+                let mut order_meta = self.order_meta.clone();
+                let mut next_trade_id = self.next_trade_id;
                 for &(id, quantity) in &allocations {
                     let order = orders.remove(&id).expect("allocated order");
                     let (order, event) = settle_fill(
@@ -703,6 +788,71 @@ impl PaperExecutionEngine {
                         quantity,
                         self.config.fee_schedule.maker_fee_rate_quote,
                     )?;
+                    let meta = order_meta.get_mut(&id).expect("order metadata");
+                    meta.last_executed_at = Some(trade.executed_at);
+                    let trade_id = next_trade_id;
+                    next_trade_id = next_trade_id
+                        .checked_add(1)
+                        .ok_or(crate::book_units::NumericError::Overflow)?;
+                    if emit_user_events {
+                        let PaperEvent::OrderFilled {
+                            price,
+                            fee_amount_quote,
+                            ..
+                        } = &event
+                        else {
+                            unreachable!()
+                        };
+                        let executed_amount =
+                            meta.start_amount.checked_sub(order.remaining_amount)?;
+                        let status = if order.remaining_amount == Quantity::ZERO {
+                            OrderStatus::FullyFilled
+                        } else {
+                            OrderStatus::PartiallyFilled
+                        };
+                        staged_user_events.push(UserEvent::Trade(vec![UserTrade {
+                            trade_id,
+                            order_id: id,
+                            pair: order.pair.clone(),
+                            side: order.side,
+                            order_type: order.order_type,
+                            amount: quantity,
+                            price: *price,
+                            liquidity: TradeLiquidity::Maker,
+                            fee_amount_base: Amount::ZERO,
+                            fee_amount_quote: *fee_amount_quote,
+                            executed_at: trade.executed_at,
+                        }]));
+                        staged_user_events.push(UserEvent::OrderUpdated(vec![UserOrderUpdate {
+                            order_id: id,
+                            pair: order.pair.clone(),
+                            side: order.side,
+                            order_type: order.order_type,
+                            status,
+                            start_amount: Some(meta.start_amount),
+                            remaining_amount: Some(order.remaining_amount),
+                            executed_amount,
+                            price: order.price,
+                            average_price: *price,
+                            trigger_price: None,
+                            post_only: order.post_only,
+                            user_cancelable: order.remaining_amount > Quantity::ZERO,
+                            ordered_at: meta.ordered_at,
+                            executed_at: Some(trade.executed_at),
+                            canceled_at: None,
+                            expire_at: None,
+                            triggered_at: None,
+                        }]));
+                        let changed = balances
+                            .iter()
+                            .filter(|(asset, _)| {
+                                asset.as_str() == self.base_asset
+                                    || asset.as_str() == self.quote_asset
+                            })
+                            .map(|(_, balance)| balance.clone())
+                            .collect();
+                        staged_user_events.push(UserEvent::BalanceUpdated(changed));
+                    }
                     if order.remaining_amount > Quantity::ZERO || self.cancel_at.contains_key(&id) {
                         orders.insert(id, order);
                     }
@@ -711,6 +861,8 @@ impl PaperExecutionEngine {
                 }
                 self.balances = balances;
                 self.open_orders = orders;
+                self.order_meta = order_meta;
+                self.next_trade_id = next_trade_id;
             }
             self.buffered_trades.pop_first();
             self.queue_model.commit_allocations(plan);
@@ -719,6 +871,7 @@ impl PaperExecutionEngine {
                     self.queue_model.remove(*id);
                     self.effective_after.remove(id);
                     self.cancel_at.remove(id);
+                    self.order_meta.remove(id);
                 }
             }
             self.record_queue(false);
@@ -729,19 +882,24 @@ impl PaperExecutionEngine {
                 self.record_event_with_account(event.clone(), account);
                 events.push(event);
             }
+            user_events.extend(staged_user_events);
         }
-        events.extend(self.finalize_cancellations(through_ms)?);
+        let (cancel_events, cancel_user_events) =
+            self.finalize_cancellations(through_ms, emit_user_events)?;
+        events.extend(cancel_events);
+        user_events.extend(cancel_user_events);
         self.watermark_ms = Some(through_ms);
         self.record_settlement();
-        Ok(events)
+        Ok((events, user_events))
     }
 
     fn finalize_cancellations(
         &mut self,
         through_ms: i64,
-    ) -> Result<Vec<PaperEvent>, PaperExecutionError> {
+        emit_user_events: bool,
+    ) -> Result<(Vec<PaperEvent>, Vec<UserEvent>), PaperExecutionError> {
         if !self.settlement_issues.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let ids: Vec<_> = self
             .cancel_at
@@ -750,11 +908,12 @@ impl PaperExecutionEngine {
             .map(|(id, _)| *id)
             .collect();
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut balances = self.balances.clone();
         let mut orders = self.open_orders.clone();
         let mut staged = Vec::new();
+        let mut staged_user_events = Vec::new();
         for id in &ids {
             if let Some(order) = orders.remove(id) {
                 let asset = if order.side == OrderSide::Buy {
@@ -770,6 +929,42 @@ impl PaperExecutionEngine {
                         self.config.fee_schedule.maker_fee_rate_quote,
                     )?,
                 )?;
+                if emit_user_events && order.remaining_amount > Quantity::ZERO {
+                    let meta = self.order_meta.get(id).expect("order metadata");
+                    let executed_amount = meta.start_amount.checked_sub(order.remaining_amount)?;
+                    let status = if executed_amount > Quantity::ZERO {
+                        OrderStatus::CanceledPartiallyFilled
+                    } else {
+                        OrderStatus::CanceledUnfilled
+                    };
+                    let average_price = if executed_amount > Quantity::ZERO {
+                        order.price.expect("limit price")
+                    } else {
+                        Price::ZERO
+                    };
+                    staged_user_events.push(UserEvent::OrderUpdated(vec![UserOrderUpdate {
+                        order_id: *id,
+                        pair: order.pair.clone(),
+                        side: order.side,
+                        order_type: order.order_type,
+                        status,
+                        start_amount: Some(meta.start_amount),
+                        remaining_amount: Some(order.remaining_amount),
+                        executed_amount,
+                        price: order.price,
+                        average_price,
+                        trigger_price: None,
+                        post_only: order.post_only,
+                        user_cancelable: false,
+                        ordered_at: meta.ordered_at,
+                        executed_at: meta.last_executed_at,
+                        canceled_at: self.cancel_at.get(id).copied(),
+                        expire_at: None,
+                        triggered_at: None,
+                    }]));
+                    staged_user_events
+                        .push(UserEvent::BalanceUpdated(vec![balances[asset].clone()]));
+                }
                 let event = PaperEvent::OrderCancelled {
                     order_id: *id,
                     order,
@@ -786,13 +981,14 @@ impl PaperExecutionEngine {
             self.cancel_at.remove(&id);
             self.effective_after.remove(&id);
             self.queue_model.remove(id);
+            self.order_meta.remove(&id);
         }
         let mut events = Vec::new();
         for (event, account) in staged {
             self.record_event_with_account(event.clone(), account);
             events.push(event);
         }
-        Ok(events)
+        Ok((events, staged_user_events))
     }
 
     /// 有限遅延を仮定して自動確定する場合だけ明示設定する。既定では自動確定しない。

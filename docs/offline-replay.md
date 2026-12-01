@@ -135,11 +135,13 @@ backtest時は戦略のinfoログを抑制します。市場入力に切断が�
 
 各行はUTF-8のJSONオブジェクトと改行です。共通項目は
 `format_version: 1`、`exchange`、`stream`、`session_id`、`connection_id`、
-`sequence`、`received_at_micros` です。対応する組合せはbitbank/publicとbybit/linearです。
+`sequence`、`received_at_micros` です。対応する組合せは `bitbank/public`、`bitbank/private`、`bybit/linear` です。
 
 - `kind: connected` は `endpoint` と `subscriptions` を持ちます。
-- `kind: message` はコールバックに渡されたJSON全体を `message` に持ちます。
-- `kind: disconnected` は `reason` を持ちます。値はtransport_closed、scheduled_refresh、shutdown、capture_gapです。
+- `kind: message` はコールバックに渡されたJSON全体を `message` に持ちます。`bitbank/private` では Private Stream の通知オブジェクト（`{"method": ..., "params": ...}`）を持ち、`decode_bitbank_private` により `BotEvent::User(UserEvent)` へ変換されます。販売所・入出金・信用取引の通知や終端合わせ用の `["heartbeat"]` マーカーはスキップします。
+- `kind: disconnected` は `reason` を持ちます。値はtransport_closed、scheduled_refresh、shutdown、capture_gapです。`bitbank/private` では `Connected` / `Disconnected` がそれぞれ `UserEvent::StreamStatus`（`Connected` / `Disconnected` / `Reconnected`）としても配送されます（`recovery: false` の場合は切断時点で停止）。
+
+注意: `bitbank/private` の収録ログ再生は過去の live trading 通知を元の受信時刻で再生する用途です。backtest で戦略自身が発注・約定させた模擬通知を受け取る場合は、`PaperTradingVenue::with_user_events()` または `OwnedPaperExecution::with_user_events()` を使用します（両者を同時に有効にしないでください）。
 
 sequenceはsession内で1から連続し、接続・ファイル境界でリセットしません。
 source内の時刻逆行、sequence欠落・重複、接続ID再利用、接続外message、
@@ -178,7 +180,7 @@ cargo test --locked --test simulation
 
 `EventStrategy::on_event`は同期的に`Request`を出力する。口座照会・発注・取消の結果は、要求IDを持つ後続の`StrategyEvent::Response`として受け取る。`true`を返す間は新しい市場配送を保留するため、従来のasyncハンドラーの応答待ちを明示的な状態として表現できる。内部市場・注文の有効化・約定の確定は、その間も進む。
 
-`EventRunner`は`OwnedPaperExecution`を単独所有する。市場配送ごとのFuture、共有context、waker、取引所へのMutex経由のアクセスは不要になる。注文・照会の登録と処理、採取値の凍結、市場順序、先読み、終了判定はasync版と共通。要求の登録と完了は同じではなく、設定されたentry/response遅延を維持する。
+`EventRunner`は`OwnedPaperExecution`を単独所有する。市場配送ごとのFuture、共有context、waker、取引所へのMutex経由のアクセスは不要になる。注文・照会の登録と処理、採取値の凍結、市場順序、先読み、終了判定はasync版と共通。要求の登録と完了は同じではなく、設定されたentry/response遅延を維持する。`OwnedPaperExecution::with_user_events()` を有効にすると、async 版と同じ順序・時刻で `StrategyEvent::Input(BotEvent::User(..))` も配送する。
 
 best_mmの比較実行（引数は`--backtest`と同じ）:
 
