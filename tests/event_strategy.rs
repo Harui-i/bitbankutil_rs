@@ -176,6 +176,7 @@ impl BotStrategy<PaperTradingVenue> for AsyncStrategy {
     ) -> Result<(), String> {
         match event {
             BotEvent::Market(e) => market(&self.trace, &e, ctx.now_ms()),
+            BotEvent::User(u) => log(&self.trace, "user", ctx.now_ms(), json!(u)),
             BotEvent::Custom(()) => {
                 let pair = if self.bad_pair { "bad_jpy" } else { "btc_jpy" };
                 let account = ctx.venue().account_snapshot(pair).await;
@@ -260,6 +261,10 @@ impl EventStrategy for Commands {
         let command = match event {
             StrategyEvent::Input(BotEvent::Market(e)) => {
                 market(&self.trace, &e, now);
+                return Ok(false);
+            }
+            StrategyEvent::Input(BotEvent::User(u)) => {
+                log(&self.trace, "user", now, json!(u));
                 return Ok(false);
             }
             StrategyEvent::Input(BotEvent::Custom(())) => {
@@ -355,49 +360,63 @@ async fn commands_match_async_delivery_query_samples_orders_fills_and_reports() 
                             },
                         )
                         .unwrap();
-                    for end_time_ms in [None, Some(140)] {
-                        let expected = Trace::default();
-                        let actual = Trace::default();
-                        let venue = PaperTradingVenue::with_latency(engine(delta), latency)
-                            .unwrap()
-                            .with_simulation_config(config)
-                            .unwrap();
-                        let mut a = BotRunner::new(
-                            AsyncStrategy {
-                                trace: expected.clone(),
-                                bad_pair,
-                            },
-                            venue,
-                        );
-                        let mut b = EventRunner::new(
-                            Commands {
-                                trace: actual.clone(),
-                                bad_pair,
-                                stage: 0,
-                                order: None,
-                            },
-                            OwnedPaperExecution::new(engine(delta), latency, config).unwrap(),
-                        );
-                        let options = ReplayOptions {
-                            recovery: true,
-                            end_time_ms,
-                        };
-                        let ar = compiled.run(&mut a, options, &AtomicBool::new(false)).await;
-                        let br = compiled
-                            .run_commands(&mut b, options, &AtomicBool::new(false))
-                            .await;
-                        assert_eq!(
-                            *actual.lock().unwrap(),
-                            *expected.lock().unwrap(),
-                            "delta={delta} delayed={delayed} bad_pair={bad_pair} gap={disconnect} end={end_time_ms:?}"
-                        );
-                        assert_eq!(
-                            serde_json::to_value(br).unwrap(),
-                            serde_json::to_value(ar).unwrap()
-                        );
-                        let diagnostics = a.paper_diagnostics().unwrap();
-                        assert_eq!(b.execution().balances(), diagnostics.balances());
-                        assert_eq!(b.execution().open_orders(), diagnostics.open_orders());
+                    for user_events in [false, true] {
+                        for end_time_ms in [None, Some(140)] {
+                            let expected = Trace::default();
+                            let actual = Trace::default();
+                            let venue = PaperTradingVenue::with_latency(engine(delta), latency)
+                                .unwrap()
+                                .with_simulation_config(config)
+                                .unwrap();
+                            let venue = if user_events {
+                                venue.with_user_events()
+                            } else {
+                                venue
+                            };
+                            let mut a = BotRunner::new(
+                                AsyncStrategy {
+                                    trace: expected.clone(),
+                                    bad_pair,
+                                },
+                                venue,
+                            );
+                            let execution =
+                                OwnedPaperExecution::new(engine(delta), latency, config).unwrap();
+                            let execution = if user_events {
+                                execution.with_user_events()
+                            } else {
+                                execution
+                            };
+                            let mut b = EventRunner::new(
+                                Commands {
+                                    trace: actual.clone(),
+                                    bad_pair,
+                                    stage: 0,
+                                    order: None,
+                                },
+                                execution,
+                            );
+                            let options = ReplayOptions {
+                                recovery: true,
+                                end_time_ms,
+                            };
+                            let ar = compiled.run(&mut a, options, &AtomicBool::new(false)).await;
+                            let br = compiled
+                                .run_commands(&mut b, options, &AtomicBool::new(false))
+                                .await;
+                            assert_eq!(
+                                *actual.lock().unwrap(),
+                                *expected.lock().unwrap(),
+                                "delta={delta} delayed={delayed} bad_pair={bad_pair} gap={disconnect} user_events={user_events} end={end_time_ms:?}"
+                            );
+                            assert_eq!(
+                                serde_json::to_value(br).unwrap(),
+                                serde_json::to_value(ar).unwrap()
+                            );
+                            let diagnostics = a.paper_diagnostics().unwrap();
+                            assert_eq!(b.execution().balances(), diagnostics.balances());
+                            assert_eq!(b.execution().open_orders(), diagnostics.open_orders());
+                        }
                     }
                 }
             }

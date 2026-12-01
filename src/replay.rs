@@ -3,8 +3,10 @@
 use crate::bitbank_bot::{
     BitbankInboundMessage, BitbankMarketEventConverter, BotEvent, BotRunner, BotStrategy, InputId,
 };
+use crate::bitbank_private_stream::BitbankPrivateEvent;
 use crate::bitbank_structs::*;
 use crate::trading_venue::TradingVenue;
+use crate::user_event::{UserEvent, UserStreamResyncReason, UserStreamStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -26,7 +28,11 @@ pub struct CaptureRecord {
     pub payload: CapturePayload,
 }
 
-type DecodedBitbank = Option<(String, BitbankInboundMessage)>;
+enum DecodedBitbank {
+    None,
+    Public(String, BitbankInboundMessage),
+    Private(UserEvent),
+}
 struct PreparedRecord {
     source: usize,
     record: CaptureRecord,
@@ -55,6 +61,7 @@ impl PreparedReplay {
         let mut driver = crate::simulation::SimulationDriver::new(config, time_model)
             .map_err(|e| invalid(format!("{e:?}")))?;
         let mut events = crate::simulation::PreparedEvents::new(self.records.len());
+        let mut private_disconnected = HashSet::new();
         for entry in &self.records {
             let record = &entry.record;
             let received = (record.received_at_micros / 1000) as i64;
@@ -63,16 +70,57 @@ impl PreparedReplay {
                 sequence: record.sequence,
             });
             let result = match &record.payload {
-                CapturePayload::Message { .. } if record.exchange == "bitbank" => {
-                    entry.bitbank.as_ref().map(|(pair, message)| {
-                        driver.admit_bitbank(
+                CapturePayload::Connected { .. }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    let status = if private_disconnected.contains(&entry.source) {
+                        UserStreamStatus::Reconnected {
+                            reason: UserStreamResyncReason::CaptureGap,
+                        }
+                    } else {
+                        UserStreamStatus::Connected
+                    };
+                    Some(driver.admit_event(
+                        received,
+                        id,
+                        BotEvent::User(UserEvent::StreamStatus(status)),
+                    ))
+                }
+                CapturePayload::Disconnected { .. }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    private_disconnected.insert(entry.source);
+                    Some(driver.admit_event(
+                        received,
+                        id,
+                        BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                            reason: UserStreamResyncReason::CaptureGap,
+                        })),
+                    ))
+                }
+                CapturePayload::Message { .. }
+                    if record.exchange == "bitbank" && record.stream == "public" =>
+                {
+                    match &entry.bitbank {
+                        DecodedBitbank::Public(pair, message) => Some(driver.admit_bitbank(
                             received,
                             id,
                             format!("{}:{}", entry.source, record.connection_id),
                             pair.clone(),
                             message.clone(),
-                        )
-                    })
+                        )),
+                        _ => None,
+                    }
+                }
+                CapturePayload::Message { .. }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    match &entry.bitbank {
+                        DecodedBitbank::Private(event) => {
+                            Some(driver.admit_event(received, id, BotEvent::User(event.clone())))
+                        }
+                        _ => None,
+                    }
                 }
                 CapturePayload::Message { .. } => custom(record)?
                     .map(|event| driver.admit_event(received, id, BotEvent::Custom(event))),
@@ -102,10 +150,23 @@ impl PreparedReplay {
             result.validation.validate(source, &record)?;
             let time = i64::try_from(record.received_at_micros / 1000).map_err(invalid)?;
             let bitbank = match &record.payload {
-                CapturePayload::Message { message } if record.exchange == "bitbank" => {
-                    decode_bitbank(message)?
+                CapturePayload::Message { message }
+                    if record.exchange == "bitbank" && record.stream == "public" =>
+                {
+                    match decode_bitbank(message)? {
+                        Some((pair, msg)) => DecodedBitbank::Public(pair, msg),
+                        None => DecodedBitbank::None,
+                    }
                 }
-                _ => None,
+                CapturePayload::Message { message }
+                    if record.exchange == "bitbank" && record.stream == "private" =>
+                {
+                    match decode_bitbank_private(message)? {
+                        Some(event) => DecodedBitbank::Private(event),
+                        None => DecodedBitbank::None,
+                    }
+                }
+                _ => DecodedBitbank::None,
             };
             if record.exchange == "bitbank"
                 && let CapturePayload::Message { message } = &mut record.payload
@@ -312,7 +373,7 @@ impl SourceValidation {
         }
         if !matches!(
             (r.exchange.as_str(), r.stream.as_str()),
-            ("bitbank", "public") | ("bybit", "linear")
+            ("bitbank", "public") | ("bitbank", "private") | ("bybit", "linear")
         ) {
             return Err(invalid("unsupported exchange/stream"));
         }
@@ -585,6 +646,27 @@ pub fn decode_bitbank(raw: &Value) -> io::Result<Option<(String, BitbankInboundM
     };
     Ok(Some((room[prefix.len()..].to_owned(), message)))
 }
+
+/// bitbank Private Stream の通知 JSON（`{"method": ..., "params": ...}`）を [`UserEvent`] に変換する。
+///
+/// JSON オブジェクト以外（例: 終端合わせ用の `["heartbeat"]` マーカー）や、
+/// 共通の現物注文・約定・残高モデルに含まれない通知種別（販売所・入出金・信用取引）は `Ok(None)` を返す。
+/// 必須フィールド欠落・型不正・数値変換エラーは `InvalidData` エラーを返す。
+pub fn decode_bitbank_private(raw: &Value) -> io::Result<Option<UserEvent>> {
+    if !raw.is_object() {
+        return Ok(None);
+    }
+    let event: BitbankPrivateEvent = crate::telemetry::decode_value(raw.clone())?;
+    UserEvent::try_from_bitbank_private(&event).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::telemetry::DecodeDiagnostic {
+                reason_code: error.reason_code(),
+                field: error.field().unwrap_or("event").to_owned(),
+            },
+        )
+    })
+}
 #[derive(Debug, serde::Serialize)]
 pub struct ReplayGap {
     pub source_index: usize,
@@ -634,6 +716,7 @@ pub struct ReplayReport {
 pub struct ReplayAdapter {
     books: BTreeMap<(usize, String, String), BitbankMarketEventConverter>,
     trades: BTreeMap<(String, i64), crate::market_event::MarketTrade>,
+    private_disconnected: HashSet<usize>,
 }
 impl ReplayAdapter {
     pub fn adapt<C>(
@@ -646,10 +729,32 @@ impl ReplayAdapter {
             CapturePayload::Disconnected { .. } => {
                 self.books
                     .retain(|(s, c, _), _| *s != source || c != &record.connection_id);
+                if record.exchange == "bitbank" && record.stream == "private" {
+                    self.private_disconnected.insert(source);
+                    return Ok(Some(BotEvent::User(UserEvent::StreamStatus(
+                        UserStreamStatus::Disconnected {
+                            reason: UserStreamResyncReason::CaptureGap,
+                        },
+                    ))));
+                }
                 Ok(None)
             }
-            CapturePayload::Connected { .. } => Ok(None),
-            CapturePayload::Message { message } if record.exchange == "bitbank" => {
+            CapturePayload::Connected { .. } => {
+                if record.exchange == "bitbank" && record.stream == "private" {
+                    let status = if self.private_disconnected.contains(&source) {
+                        UserStreamStatus::Reconnected {
+                            reason: UserStreamResyncReason::CaptureGap,
+                        }
+                    } else {
+                        UserStreamStatus::Connected
+                    };
+                    return Ok(Some(BotEvent::User(UserEvent::StreamStatus(status))));
+                }
+                Ok(None)
+            }
+            CapturePayload::Message { message }
+                if record.exchange == "bitbank" && record.stream == "public" =>
+            {
                 let Some((pair, message)) = decode_bitbank(message)? else {
                     return Ok(None);
                 };
@@ -682,6 +787,11 @@ impl ReplayAdapter {
                     }
                 }
                 Ok(event.map(BotEvent::Market))
+            }
+            CapturePayload::Message { message }
+                if record.exchange == "bitbank" && record.stream == "private" =>
+            {
+                Ok(decode_bitbank_private(message)?.map(BotEvent::User))
             }
             CapturePayload::Message { .. } => custom(record).map(|c| c.map(BotEvent::Custom)),
         }
@@ -1101,69 +1211,67 @@ async fn run_validated_simulation_replay<'a, R: crate::simulation::ReplayRuntime
                 sequence: record.sequence,
             };
             report.last_input = Some(id.clone());
-            let precomputed = match &item {
-                SimulationRecord::Block { block, index } => {
-                    (block.apply)(block, *index, &mut driver)
+            match &record.payload {
+                CapturePayload::Connected { subscriptions, .. } => {
+                    let subscriptions = subscriptions
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let candidates = report
+                        .gaps
+                        .iter_mut()
+                        .filter(|g| {
+                            g.source_index == source
+                                && g.end.is_none()
+                                && !subscriptions.is_empty()
+                                && g.subscriptions == subscriptions
+                        })
+                        .collect::<Vec<_>>();
+                    if candidates.len() == 1 {
+                        candidates.into_iter().next().unwrap().end = Some(id.clone());
+                    }
                 }
-                _ => compiled(&mut driver),
-            };
-            let admitted = if let Some(result) = precomputed {
-                result
+                CapturePayload::Disconnected { reason } => {
+                    driver.mark_incomplete(format!("source {source} disconnected: {reason}"));
+                    if !options.recovery {
+                        runner.mark_market_incomplete(reason);
+                    }
+                    report.gaps.push(ReplayGap {
+                        source_index: source,
+                        connection_id: record.connection_id.clone(),
+                        reason: reason.clone(),
+                        subscriptions: match validation
+                            .sources
+                            .get(&source)
+                            .and_then(|s| s.subscriptions.get(&record.connection_id))
+                        {
+                            Some(subscriptions) => subscriptions.clone(),
+                            None => {
+                                report.error = Some(
+                                    "compiled input does not match preflight subscriptions".into(),
+                                );
+                                break;
+                            }
+                        },
+                        start: id.clone(),
+                        end: None,
+                    });
+                    if !options.recovery {
+                        report.end_reason = ReplayEndReason::Disconnected;
+                    }
+                }
+                CapturePayload::Message { .. } => {}
+            }
+            let admitted = if report.end_reason == ReplayEndReason::Disconnected {
+                Ok(())
             } else {
-                match &record.payload {
-                    CapturePayload::Connected { subscriptions, .. } => {
-                        let subscriptions = subscriptions
-                            .iter()
-                            .cloned()
-                            .collect::<std::collections::BTreeSet<_>>();
-                        let candidates = report
-                            .gaps
-                            .iter_mut()
-                            .filter(|g| {
-                                g.source_index == source
-                                    && g.end.is_none()
-                                    && !subscriptions.is_empty()
-                                    && g.subscriptions == subscriptions
-                            })
-                            .collect::<Vec<_>>();
-                        if candidates.len() == 1 {
-                            candidates.into_iter().next().unwrap().end = Some(id.clone());
-                        }
-                        Ok(())
+                let precomputed = match &item {
+                    SimulationRecord::Block { block, index } => {
+                        (block.apply)(block, *index, &mut driver)
                     }
-                    CapturePayload::Disconnected { reason } => {
-                        driver.mark_incomplete(format!("source {source} disconnected: {reason}"));
-                        if !options.recovery {
-                            runner.mark_market_incomplete(reason);
-                        }
-                        report.gaps.push(ReplayGap {
-                            source_index: source,
-                            connection_id: record.connection_id.clone(),
-                            reason: reason.clone(),
-                            subscriptions: match validation
-                                .sources
-                                .get(&source)
-                                .and_then(|s| s.subscriptions.get(&record.connection_id))
-                            {
-                                Some(subscriptions) => subscriptions.clone(),
-                                None => {
-                                    report.error = Some(
-                                        "compiled input does not match preflight subscriptions"
-                                            .into(),
-                                    );
-                                    break;
-                                }
-                            },
-                            start: id.clone(),
-                            end: None,
-                        });
-                        if !options.recovery {
-                            report.end_reason = ReplayEndReason::Disconnected;
-                        }
-                        Ok(())
-                    }
-                    CapturePayload::Message { .. } => Ok(()),
-                }
+                    _ => compiled(&mut driver),
+                };
+                precomputed.unwrap_or(Ok(()))
             };
             report.records += 1;
             if let Err(e) = admitted {

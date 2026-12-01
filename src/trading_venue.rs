@@ -128,6 +128,28 @@ pub trait TradingVenue: Clone + Send + Sync + 'static {
     /// 切断・入力欠損をvenueに伝える。再接続後も評価の異常は残す。
     fn mark_market_incomplete(&self, _reason: &str) {}
 
+    /// ユーザーイベント（Private Stream 相当の push 通知）の配信が有効か。
+    fn user_events_enabled(&self) -> bool {
+        false
+    }
+
+    /// ユーザーイベント（Private Stream 相当の push 通知）の配信を有効化する。
+    /// `BitbankBotBuilder::with_user_events` から呼ばれる。
+    fn enable_user_events(&self) {}
+
+    /// 模擬venueで通知時刻に達したユーザーイベントを取り出す。
+    /// 戦略用の `strategy_view()` では空を返し、実行基盤だけが配送する。
+    fn drain_user_events(&self) -> Vec<(i64, crate::user_event::UserEvent)> {
+        Vec::new()
+    }
+
+    #[doc(hidden)]
+    fn bitbank_private_stream_source(
+        &self,
+    ) -> Option<crate::bitbank_private_stream::PrivateStreamSource> {
+        None
+    }
+
     fn recorder(&self) -> Option<crate::execution_recording::ExecutionRecorder> {
         None
     }
@@ -215,6 +237,9 @@ fn convert_account_snapshot(
 pub struct BitbankTradingVenue {
     recorder: Option<crate::execution_recording::ExecutionRecorder>,
     api_client: BitbankPrivateApiClient,
+    private_stream_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    private_stream_endpoint: Option<reqwest::Url>,
+    execution_access: bool,
 }
 
 impl BitbankTradingVenue {
@@ -231,13 +256,56 @@ impl BitbankTradingVenue {
         Self {
             api_client,
             recorder: None,
+            private_stream_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            private_stream_endpoint: None,
+            execution_access: true,
         }
+    }
+
+    /// `BitbankBotBuilder` での起動時に bitbank Private Stream を購読し、
+    /// `BotEvent::User` として戦略へ配送する設定を有効にする。
+    pub fn with_private_stream(self) -> Self {
+        self.private_stream_enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_private_stream_endpoint(mut self, endpoint: reqwest::Url) -> Self {
+        self.private_stream_endpoint = Some(endpoint);
+        self.with_private_stream()
     }
 }
 
 impl TradingVenue for BitbankTradingVenue {
     fn mode(&self) -> &'static str {
         "live"
+    }
+    fn strategy_view(&self) -> Self {
+        let mut view = self.clone();
+        view.execution_access = false;
+        view
+    }
+    fn user_events_enabled(&self) -> bool {
+        self.execution_access
+            && self
+                .private_stream_enabled
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn enable_user_events(&self) {
+        if self.execution_access {
+            self.private_stream_enabled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn bitbank_private_stream_source(
+        &self,
+    ) -> Option<crate::bitbank_private_stream::PrivateStreamSource> {
+        self.execution_access
+            .then(|| crate::bitbank_private_stream::PrivateStreamSource {
+                private_api: self.api_client.clone(),
+                pubnub_endpoint: self.private_stream_endpoint.clone(),
+            })
     }
     fn recorder(&self) -> Option<crate::execution_recording::ExecutionRecorder> {
         self.recorder.clone()

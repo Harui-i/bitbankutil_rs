@@ -95,8 +95,16 @@ snapshot以前の内部差分は後から遡及適用せず、板不足として
 - 注文一覧と残高の採取は原子的ではなく、古い照会結果を通知用キャッシュへ書き戻しません。
 - 約定・取消確定からnotification_ms後に口座へ通知します。公開約定の戦略向け配送より先に届くこともあります。
 
-通知用キャッシュは `known_account_snapshot()` です。通知は内部状態遷移の一貫したprefixを公開するため、
-遅い先行通知が後続通知も遅らせる場合があります。照会はこのキャッシュと独立して内部状態を採取します。
+### ユーザーイベント（push 通知）と `known_account_snapshot()` の役割分担
+
+Private Stream 相当の push 通知を live trading・paper trading・backtest で共通に扱う場合は、`BotEvent::User(UserEvent)` を使用します。
+
+- **paper trading（`BitbankBotBuilder`）**: `BitbankBotBuilder::with_user_events()`（または `PaperTradingVenue::with_user_events()`）を有効にすると、注文受付（`OrderNew`・`BalanceUpdated`）、約定（`Trade`・`OrderUpdated`・`BalanceUpdated`）、取消確定（`OrderUpdated`・`BalanceUpdated`）を `PaperLatencyConfig::notification_ms` に従って戦略へ配送します。
+- **backtest（`BotRunner` / `EventRunner`）**: `PaperTradingVenue::with_user_events()` または `OwnedPaperExecution::with_user_events()` を有効にすると、同じ仮想時計・決定性・遅延モデルで `BotEvent::User`（`EventStrategy` では `StrategyEvent::Input(BotEvent::User(..))`）を配送します。
+- **live trading（`BitbankBotBuilder`）**: `BitbankBotBuilder::with_user_events()`（または `BitbankTradingVenue::with_private_stream()`）を有効にすると、`BitbankPrivateStream` を購読して現物の注文・約定・残高通知を同じ `BotEvent::User(UserEvent)` として配送します。通信断・トークン再取得・チャンネル切替・デコード失敗などで通知欠落があり得る場合は `UserEvent::StreamStatus`（`requires_resync() == true`）を送るため、戦略側で `ctx.venue().account_snapshot(pair)` による REST 照合を行ってください。
+- **`PaperTradingVenue::known_account_snapshot()`**: paper trading 専用の pull 型ローカル口座キャッシュです。`TradingVenue` トレイトや `OwnedPaperExecution` には公開しません。発注・取消の応答（`response_ms`）と約定・取消確定の通知（`notification_ms`）の一貫した prefix を反映するため、遅い先行通知が後続通知も遅らせる場合があります。照会（`account_snapshot`）はこのキャッシュと独立して内部状態を採取します。
+
+push 通知の `UserEvent` は既定では無効であり、REST 照会のみを使う既存戦略には追加のイベント配送や生成コストをかけません。有効時は、未配送の `UserEvent` も `pending_operations` と `unsettled` に計上し、終了時刻や EOF で強制完了させません。また実行記録が有効な場合は `paper_user_event` と `user_event` として保存します。
 取引所で有効化した時点で資金を判定・拘束し、送信中の要求のためのローカル予約はしません。
 同じ資金を見て送った競合要求は一方が拒否され得ます。Futureのdropは送信済み要求を取り消しません。
 

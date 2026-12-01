@@ -77,6 +77,7 @@ struct StoredMarket {
 #[derive(Serialize, Deserialize)]
 enum StoredBotEvent<C> {
     Market(StoredEvent),
+    User(crate::user_event::UserEvent),
     Custom(C),
 }
 #[derive(Serialize, Deserialize)]
@@ -122,6 +123,7 @@ impl<C: Clone> PreparedEvents<C> {
                         BotEvent::Market(e) => {
                             StoredBotEvent::Market(StoredEvent::encode(e, &mut books))
                         }
+                        BotEvent::User(u) => StoredBotEvent::User(u.clone()),
                         BotEvent::Custom(c) => StoredBotEvent::Custom(c.clone()),
                     },
                 )
@@ -172,6 +174,7 @@ impl<C> StoredEvents<C> {
                         id,
                         event: match event {
                             StoredBotEvent::Market(e) => BotEvent::Market(e.decode(&mut books)?),
+                            StoredBotEvent::User(u) => BotEvent::User(u),
                             StoredBotEvent::Custom(c) => BotEvent::Custom(c),
                         },
                     },

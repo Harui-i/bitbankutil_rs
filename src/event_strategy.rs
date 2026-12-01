@@ -87,10 +87,20 @@ impl<S: EventStrategy> EventRunner<S> {
         }
         Ok(())
     }
+    fn drain_user_events(&mut self) -> Result<(), String> {
+        for (_, event) in self.execution.drain_user_events() {
+            if self.deliveries.len() >= 10_000 {
+                return Err("delivery limit".into());
+            }
+            self.deliveries.push_back(BotEvent::User(event));
+        }
+        Ok(())
+    }
     fn drive(&mut self, time: i64) -> Result<(), String> {
         loop {
-            // 同msの操作→確定→照会採取→応答を処理してから戦略へ戻す。
+            // 同msの操作→確定→照会採取→応答・通知を処理してから戦略へ戻す。
             self.execution.process(time).map_err(|e| format!("{e:?}"))?;
+            self.drain_user_events()?;
             if let Some(response) = self.execution.response() {
                 self.requests.remove(&response.id);
                 self.dispatch(StrategyEvent::Response(response))?;
@@ -132,7 +142,8 @@ impl<S: EventStrategy> ReplayRuntime for EventRunner<S> {
         Ok(())
     }
     fn process_internal_events(&mut self, time: i64) -> Result<(), String> {
-        self.execution.process(time).map_err(|e| format!("{e:?}"))
+        self.execution.process(time).map_err(|e| format!("{e:?}"))?;
+        self.drain_user_events()
     }
     fn advance_time(&mut self, time: i64) -> Result<(), String> {
         if self.now.is_some_and(|now| time < now) {

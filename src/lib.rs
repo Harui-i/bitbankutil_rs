@@ -14,6 +14,7 @@ pub mod paper_execution;
 pub mod response_handler;
 pub mod telemetry;
 pub mod trading_venue;
+pub mod user_event;
 pub mod websocket_handler;
 
 pub mod depth {

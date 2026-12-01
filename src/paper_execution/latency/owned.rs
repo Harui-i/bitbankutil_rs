@@ -51,6 +51,17 @@ impl OwnedPaperExecution {
     pub fn open_orders(&self) -> Vec<OpenOrder> {
         self.engine.open_orders()
     }
+    /// Private Stream 相当の模擬ユーザーイベント（`BotEvent::User`）の push 配信を有効にする。
+    ///
+    /// 有効化すると、注文受付・約定・取消・残高変化が `PaperLatencyConfig::notification_ms` に従って
+    /// `EventRunner` 経由で `StrategyEvent::Input(BotEvent::User(..))` として配送される。
+    pub fn with_user_events(mut self) -> Self {
+        self.state.user_events_enabled = true;
+        self
+    }
+    pub(crate) fn drain_user_events(&mut self) -> Vec<(i64, UserEvent)> {
+        self.state.ready_user_events.drain(..).collect()
+    }
     pub(crate) fn config(&self) -> crate::simulation::SimulationConfig {
         self.state.simulation
     }

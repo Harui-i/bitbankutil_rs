@@ -277,6 +277,7 @@ impl<V: TradingVenue> BotStrategy<V> for MyBot {
     ) -> Result<(), Self::Error> {
         let event = match event {
             BotEvent::Market(event) => event,
+            BotEvent::User(_) => return Ok(()),
             BotEvent::Custom(never) => match never {},
         };
         match event {
