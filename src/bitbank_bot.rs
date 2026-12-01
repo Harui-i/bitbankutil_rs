@@ -810,6 +810,41 @@ async fn run_bitbank_private_feed<E>(
                     connect_delay = (connect_delay * 2).min(MAX_CONNECT_RETRY);
                     continue 'connect;
                 }
+                Err(error) if error.is_retryable_connect() => {
+                    let reason_code = error.reason_code();
+                    if failures.record_for("subscribe", reason_code) {
+                        tracing::warn!(
+                            event = "private_stream_retrying",
+                            reason_code,
+                            http_status = error.http_status(),
+                            exchange_code = error.exchange_code(),
+                            retry_delay_ms = connect_delay.as_millis() as u64,
+                            failure_count = failures.total,
+                            suppressed_count = failures.suppressed,
+                            action = "reconnect"
+                        );
+                    }
+                    stream.close();
+                    disconnected_reason = Some(UserStreamResyncReason::TransportError);
+                    if event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::Disconnected {
+                                reason: UserStreamResyncReason::TransportError,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!(
+                            event = "private_stream_stopped",
+                            reason = "downstream_closed"
+                        );
+                        break 'connect;
+                    }
+                    tokio::time::sleep(connect_delay).await;
+                    connect_delay = (connect_delay * 2).min(MAX_CONNECT_RETRY);
+                    continue 'connect;
+                }
                 Err(error) => {
                     let reason = match error {
                         BitbankPrivateStreamError::ChannelAndToken { .. }
@@ -1892,6 +1927,148 @@ mod tests {
                 && e["fields"]["reason_code"] == "channel_and_token_failed"
                 && e["fields"]["exchange_code"] == 20001
         }));
+    }
+
+    #[tokio::test]
+    async fn live_private_stream_retries_transient_token_refresh_failure_and_recovers() {
+        use crate::bitbank_private::http_tests::serve;
+        use crate::telemetry::tests::Capture;
+        use crate::trading_venue::BitbankTradingVenue;
+        use crate::user_event::{UserStreamResyncReason, UserStreamStatus};
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+
+        struct UserCollector(mpsc::UnboundedSender<UserEvent>);
+        impl BotStrategy<BitbankTradingVenue> for UserCollector {
+            type CustomEvent = Infallible;
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                _ctx: &BotContext<Self::CustomEvent, BitbankTradingVenue>,
+            ) -> Result<(), Self::Error> {
+                if let BotEvent::User(user_event) = event {
+                    let _ = self.0.send(user_event);
+                }
+                Ok(())
+            }
+        }
+
+        let auth_first =
+            r#"{"success":1,"data":{"pubnub_channel":"channel-a","pubnub_token":"token-1"}}"#;
+        // トークン再取得の1回目は一時障害（exchange_code: None）を返す。
+        let auth_transient_failure =
+            r#"{"success":1,"data":{"pubnub_channel":"","pubnub_token":""}}"#;
+        let auth_recovered =
+            r#"{"success":1,"data":{"pubnub_channel":"channel-a","pubnub_token":"token-2"}}"#;
+        let (private_api, auth_server) = serve([
+            ("GET /v1/user/subscribe HTTP/1.1", None, auth_first),
+            (
+                "GET /v1/user/subscribe HTTP/1.1",
+                None,
+                auth_transient_failure,
+            ),
+            ("GET /v1/user/subscribe HTTP/1.1", None, auth_recovered),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let pubnub_server = std::thread::spawn(move || {
+            let empty = r#"{"t":{"t":"100","r":1},"m":[]}"#;
+            let recovered_batch = r#"{
+                "t":{"t":"101","r":1},
+                "m":[
+                    {"d":{"method":"asset_update","params":[{"asset":"btc","amountPrecision":8,"freeAmount":"1.5","lockedAmount":"0","onhandAmount":"1.5","withdrawingAmount":"0"}]}}
+                ]
+            }"#;
+            let expected = [
+                ("token-1", "0", None, 200, empty),
+                ("token-1", "100", Some("1"), 403, ""),
+                // 同一チャンネルで復旧するためカーソル（tt=100, tr=1）を維持したまま再購読する。
+                ("token-2", "100", Some("1"), 200, recovered_batch),
+            ];
+            for (expected_auth, expected_tt, expected_tr, status, body) in expected {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line.split_whitespace().nth(1).unwrap();
+                let url = reqwest::Url::parse(&format!("http://example.test{path}")).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(query["auth"], expected_auth);
+                assert_eq!(query["tt"], expected_tt);
+                assert_eq!(query.get("tr").map(|v| v.as_ref()), expected_tr);
+                for line in reader.by_ref().lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            if let Ok((socket, _)) = listener.accept() {
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(socket);
+                let _ = reader.read_line(&mut String::new());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.subscriber());
+        let venue = BitbankTradingVenue::new(private_api).with_private_stream_endpoint(endpoint);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runtime = BitbankBotBuilder::new(UserCollector(tx), venue)
+            .with_user_events()
+            .spawn();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while received.len() < 3 {
+                received.push(rx.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+
+        runtime.shutdown().await.unwrap();
+        auth_server.join().unwrap();
+        pubnub_server.join().unwrap();
+
+        assert_eq!(
+            received[0],
+            UserEvent::StreamStatus(UserStreamStatus::Connected)
+        );
+        assert_eq!(
+            received[1],
+            UserEvent::StreamStatus(UserStreamStatus::Reconnected {
+                reason: UserStreamResyncReason::TransportError
+            })
+        );
+        assert!(matches!(
+            &received[2],
+            UserEvent::BalanceUpdated(balances) if balances[0].asset == "btc" && balances[0].free_amount == literal("1.5")
+        ));
+        let events = capture.events();
+        assert!(events.iter().any(|e| {
+            e["fields"]["event"] == "private_stream_retrying"
+                && e["fields"]["action"] == "retry_token_refresh"
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["fields"]["event"] == "private_stream_terminated")
+        );
     }
 }
 

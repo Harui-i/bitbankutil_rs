@@ -94,15 +94,17 @@ impl BitbankPrivateStreamError {
         }
     }
 
-    pub(crate) fn is_retryable_connect(self) -> bool {
+    pub(crate) fn is_retryable_credentials(self) -> bool {
         matches!(
             self,
-            Self::Transport
-                | Self::HttpStatus(408 | 429 | 500..=599)
-                | Self::ChannelAndToken {
-                    exchange_code: None
-                }
+            Self::ChannelAndToken {
+                exchange_code: None | Some(10000 | 10005 | 10007 | 10008 | 10009)
+            }
         )
+    }
+
+    pub(crate) fn is_retryable_connect(self) -> bool {
+        self.is_retryable_credentials() || is_retryable(self)
     }
 }
 
@@ -240,10 +242,27 @@ impl BitbankPrivateStream {
             }
 
             if self.needs_token {
-                let changed = self.refresh_token().await?;
-                had_token_refresh = true;
-                channel_changed |= changed;
-                refreshed = true;
+                match self.refresh_token().await {
+                    Ok(changed) => {
+                        had_token_refresh = true;
+                        channel_changed |= changed;
+                        refreshed = true;
+                    }
+                    Err(error) if error.is_retryable_credentials() => {
+                        tracing::warn!(
+                            event = "private_stream_retrying",
+                            reason_code = error.reason_code(),
+                            exchange_code = error.exchange_code(),
+                            retry_delay_ms = retry_delay.as_millis() as u64,
+                            action = "retry_token_refresh"
+                        );
+                        had_transport_retry = true;
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
 
             match self.subscribe().await {
