@@ -294,6 +294,8 @@ pub enum BitbankInboundMessage {
     Transactions(Vec<BitbankTransactionDatum>),
     DepthDiff(BitbankDepthDiff),
     DepthWhole(BitbankDepthWhole),
+    /// WebSocket の配送欠落。次の完全板から復元をやり直す。
+    DepthGap,
     CircuitBreakInfo(BitbankCircuitBreakInfo),
 }
 
@@ -304,6 +306,7 @@ impl BitbankInboundMessage {
             Self::Transactions(_) => "transactions",
             Self::DepthDiff(_) => "depth_diff",
             Self::DepthWhole(_) => "depth_whole",
+            Self::DepthGap => "depth_gap",
             Self::CircuitBreakInfo(_) => "circuit_break_info",
         }
     }
@@ -317,6 +320,7 @@ impl BitbankInboundMessage {
                 Some(crate::telemetry::safe(&v.sequenceId)),
             ),
             Self::CircuitBreakInfo(v) => (v.timestamp.as_i64(), None),
+            Self::DepthGap => (None, None),
         }
     }
 }
@@ -432,6 +436,15 @@ impl BitbankMarketEventConverter {
                 Some(MarketEvent::Transactions {
                     pair: self.pair.clone(),
                     transactions,
+                })
+            }
+            BitbankInboundMessage::DepthGap => {
+                self.depth = BitbankDepth::new();
+                self.depth_degraded = true;
+                self.waiting_logged = false;
+                Some(MarketEvent::DepthUpdated {
+                    pair: self.pair.clone(),
+                    depth: MarketDepthSnapshot::empty(),
                 })
             }
             BitbankInboundMessage::DepthDiff(depth_diff) => {

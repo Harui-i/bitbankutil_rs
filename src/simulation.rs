@@ -508,6 +508,7 @@ impl<C: Send + 'static> SimulationDriver<C> {
                 false,
             ),
             BitbankInboundMessage::Transactions(_) => (0, None, false),
+            BitbankInboundMessage::DepthGap => return Err("Bitbank WebSocket input gap".into()),
         };
         if let Some(book_seq) = book_seq {
             let key = (stream.clone(), pair.clone(), whole, book_seq);
