@@ -608,6 +608,7 @@ pub(crate) fn simulation_reason(reason: &str) -> &'static str {
         "book sequence contradicts exchange timestamp order" => "book_sequence_conflict",
         "conflicting book sequence" => "book_sequence_conflict",
         "conflicting transaction ID" => "transaction_conflict",
+        "public websocket transaction loss" => "public_websocket_transaction_loss",
         "received time reversed" => "received_time_reversed",
         "simulation limit reversed" => "simulation_time_reversed",
         "market occurrence is after receipt; check clock offset" => "clock_offset",

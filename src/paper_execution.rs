@@ -672,6 +672,11 @@ impl PaperExecutionEngine {
                 recorder.record_lazy("paper_queue_book", || serde_json::json!({"model":self.execution_model(),"book":self.queue_model.evidence(),"issues":self.queue_model.issues}));
             }
         }
+        if let MarketEvent::TradeStreamIncomplete { pair } = event
+            && pair == &self.config.pair
+        {
+            self.mark_incomplete("public websocket transaction loss");
+        }
         if let MarketEvent::MarketModeUnavailable { pair } = event
             && pair == &self.config.pair
         {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
-const GAP_SLOTS: usize = 2;
+const GAP_SLOTS: usize = 3;
 
 pub(crate) struct ObservedMessage {
     pub received_at_ms: i64,
@@ -42,14 +42,14 @@ struct CallbackState {
     // 通常メッセージが入るまで、同じ種類の欠落通知は重ねて入れない。
     depth_gap_queued: bool,
     mode_gap_queued: bool,
+    trade_gap_queued: bool,
     lost_depth_sequence: Option<u64>,
     connection_epoch: u64,
 }
 
 /// 公開WSを起動し、メッセージをコールバックの受信順に送る。
 ///
-/// 配送バッファが満杯になると `BitbankInboundMessage::DepthGap` または
-/// `BitbankInboundMessage::MarketModeGap` で欠落を通知する。
+/// 配送バッファが満杯になると、板・取引モード・公開約定の欠落を通知する。
 /// 接続エラーは理由を記録して終了する。
 pub async fn run_websocket(
     pair: String,
@@ -95,7 +95,7 @@ async fn run_websocket_inner(
     observation: Option<crate::execution_recording::ExecutionRecorder>,
     stale_after: std::time::Duration,
 ) {
-    // 通常メッセージ128件に加え、板と取引モードの欠落通知に1枠ずつ確保する。
+    // 通常メッセージ128件に加え、板・取引モード・公開約定の欠落通知に1枠ずつ確保する。
     let (queue_tx, queue_rx) = mpsc::channel(128 + GAP_SLOTS);
     let state = Arc::new(Mutex::new(CallbackState {
         failures: crate::telemetry::Failures::new("websocket", &pair),
@@ -363,31 +363,46 @@ fn dispatch_observed_callback(
                 if tx.try_send(observed).is_ok() {
                     guard.depth_gap_queued = false;
                     guard.mode_gap_queued = false;
+                    guard.trade_gap_queued = false;
                 }
             } else if !tx.is_closed() {
-                let (queued, gap, action) = if matches!(
-                    &observed.message,
-                    BitbankInboundMessage::CircuitBreakInfo(_)
-                ) {
-                    (
+                let (queued, gap, action) = match &observed.message {
+                    BitbankInboundMessage::Ticker(_) => {
+                        if guard.failures.record("ticker_buffer_full") {
+                            tracing::warn!(
+                                event = "ws_delivery_failed",
+                                reason_code = "buffer_full",
+                                action = "drop_ticker",
+                                failure_count = guard.failures.total
+                            );
+                        }
+                        return;
+                    }
+                    BitbankInboundMessage::CircuitBreakInfo(_) => (
                         &mut guard.mode_gap_queued,
                         BitbankInboundMessage::MarketModeGap,
                         "invalidate_market_mode",
-                    )
-                } else {
-                    let sequence = match &observed.message {
-                        BitbankInboundMessage::DepthDiff(diff) => diff.s.parse::<u64>().ok(),
-                        BitbankInboundMessage::DepthWhole(whole) => {
-                            whole.sequenceId.parse::<u64>().ok()
-                        }
-                        _ => None,
-                    };
-                    guard.lost_depth_sequence = guard.lost_depth_sequence.max(sequence);
-                    (
-                        &mut guard.depth_gap_queued,
-                        BitbankInboundMessage::DepthGap,
-                        "invalidate_book",
-                    )
+                    ),
+                    BitbankInboundMessage::Transactions(_) => (
+                        &mut guard.trade_gap_queued,
+                        BitbankInboundMessage::TradeGap,
+                        "invalidate_trade_stream",
+                    ),
+                    message => {
+                        let sequence = match message {
+                            BitbankInboundMessage::DepthDiff(diff) => diff.s.parse::<u64>().ok(),
+                            BitbankInboundMessage::DepthWhole(whole) => {
+                                whole.sequenceId.parse::<u64>().ok()
+                            }
+                            _ => None,
+                        };
+                        guard.lost_depth_sequence = guard.lost_depth_sequence.max(sequence);
+                        (
+                            &mut guard.depth_gap_queued,
+                            BitbankInboundMessage::DepthGap,
+                            "invalidate_book",
+                        )
+                    }
                 };
                 if !*queued {
                     observed.message = gap;
@@ -595,26 +610,12 @@ mod tests {
         tokio::join!(forward, consume);
     }
 
-    #[test]
-    fn overflow_invalidates_book_and_lost_market_mode_until_each_recovers() {
+    fn paper_engine() -> crate::paper_execution::PaperExecutionEngine {
         use crate::{
-            bitbank_bot::BitbankMarketEventConverter,
-            depth::Depth,
-            market_event::MarketEvent,
-            order_domain::{BalanceSnapshot, DesiredLimitOrder, OrderSide},
-            paper_execution::{
-                PaperClock, PaperExecutionConfig, PaperExecutionEngine, PaperExecutionError,
-                PaperModelUnavailable,
-            },
+            order_domain::BalanceSnapshot,
+            paper_execution::{PaperClock, PaperExecutionConfig, PaperExecutionEngine},
         };
-
-        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
-        let state = Mutex::new(CallbackState::default());
-        let dispatch = |raw| dispatch_observed_callback(raw, None, &tx, &state);
-        let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
-        let mut convert = || converter.convert(rx.try_recv().unwrap().message).unwrap();
-
-        let mut engine = PaperExecutionEngine::new(
+        PaperExecutionEngine::new(
             PaperExecutionConfig::bitbank_spot_default("trx_jpy").unwrap(),
             PaperClock::Realtime,
             [("jpy", 1000), ("trx", 0)]
@@ -628,7 +629,26 @@ mod tests {
                 .collect(),
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn overflow_invalidates_book_and_lost_market_mode_until_each_recovers() {
+        use crate::{
+            bitbank_bot::BitbankMarketEventConverter,
+            depth::Depth,
+            market_event::MarketEvent,
+            order_domain::{DesiredLimitOrder, OrderSide},
+            paper_execution::{PaperExecutionError, PaperModelUnavailable},
+        };
+
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
+        let dispatch = |raw| dispatch_observed_callback(raw, None, &tx, &state);
+        let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
+        let mut convert = || converter.convert(rx.try_recv().unwrap().message).unwrap();
+
+        let mut engine = paper_engine();
         let order =
             || DesiredLimitOrder::limit("trx_jpy".into(), OrderSide::Buy, 1.into(), 99.into());
 
@@ -676,6 +696,55 @@ mod tests {
         dispatch(market_mode("NONE"));
         engine.apply_market_event(&convert().unwrap());
         assert!(engine.place_order(order()).is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn overflow_of_public_trades_stops_paper_settlement_even_after_full_depth() {
+        use crate::{
+            bitbank_bot::BitbankMarketEventConverter,
+            market_event::MarketEvent,
+            order_domain::{DesiredLimitOrder, OrderSide},
+            paper_execution::PaperExecutionError,
+        };
+
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
+        let dispatch = |raw| dispatch_observed_callback(raw, None, &tx, &state);
+        let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
+        let mut convert = || {
+            converter
+                .convert(rx.try_recv().unwrap().message)
+                .unwrap()
+                .unwrap()
+        };
+        let mut engine = paper_engine();
+        let order =
+            || DesiredLimitOrder::limit("trx_jpy".into(), OrderSide::Buy, 1.into(), 99.into());
+
+        dispatch(snapshot("42", json!([["100", "1"]])));
+        dispatch(
+            json!(["message", {"room_name": "transactions_trx_jpy", "message": {
+                "data": {"transactions": [{"transaction_id": 1, "side": "sell", "price": "99",
+                    "amount": "2", "executed_at": 123}]}
+            }}]),
+        );
+        engine.apply_market_event(&convert());
+        assert!(engine.place_order(order()).is_ok());
+        let gap = convert();
+        assert!(matches!(&gap, MarketEvent::TradeStreamIncomplete { pair } if pair == "trx_jpy"));
+        engine.apply_market_event(&gap);
+
+        dispatch(snapshot("43", json!([["100", "1"]])));
+        engine.apply_market_event(&convert());
+        assert_eq!(
+            engine.place_order(order()),
+            Err(PaperExecutionError::InvalidTradeStream)
+        );
+        assert_eq!(
+            engine.advance_trade_watermark(i64::MAX),
+            Err(PaperExecutionError::InvalidTradeStream)
+        );
         assert!(rx.try_recv().is_err());
     }
 

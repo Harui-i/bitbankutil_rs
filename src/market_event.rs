@@ -324,6 +324,10 @@ pub enum MarketEvent {
     MarketModeUnavailable {
         pair: String,
     },
+    /// 公開約定通知が欠落した。取引履歴は完全板から復元できない。
+    TradeStreamIncomplete {
+        pair: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
