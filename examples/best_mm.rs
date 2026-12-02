@@ -319,6 +319,12 @@ impl<V: TradingVenue> BotStrategy<V> for MyBot {
             MarketEvent::CircuitBreakInfo { info, .. } => {
                 tracing::debug!(event = "circuit_break_updated", mode = %info.mode.chars().take(128).flat_map(char::escape_default).collect::<String>(), market_time_ms = info.timestamp.as_i64());
             }
+            MarketEvent::TradeStreamIncomplete { .. } => {
+                tracing::warn!(event = "trade_stream_incomplete");
+            }
+            MarketEvent::MarketModeUnavailable { .. } => {
+                tracing::warn!(event = "market_mode_unavailable");
+            }
             // Tickerイベントはこの戦略では意図的に無視される。
             MarketEvent::Ticker { .. } => {}
         }

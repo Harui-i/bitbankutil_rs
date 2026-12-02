@@ -294,7 +294,13 @@ pub enum BitbankInboundMessage {
     Transactions(Vec<BitbankTransactionDatum>),
     DepthDiff(BitbankDepthDiff),
     DepthWhole(BitbankDepthWhole),
+    /// WebSocket の配送欠落。次の完全板から復元をやり直す。
+    DepthGap,
     CircuitBreakInfo(BitbankCircuitBreakInfo),
+    /// 取引モード通知の配送欠落。次の通知で取引モードを確定する。
+    MarketModeGap,
+    /// 公開約定通知の配送欠落。取引履歴は完全板から復元できない。
+    TradeGap,
 }
 
 impl BitbankInboundMessage {
@@ -304,6 +310,9 @@ impl BitbankInboundMessage {
             Self::Transactions(_) => "transactions",
             Self::DepthDiff(_) => "depth_diff",
             Self::DepthWhole(_) => "depth_whole",
+            Self::DepthGap => "depth_gap",
+            Self::MarketModeGap => "market_mode_gap",
+            Self::TradeGap => "trade_gap",
             Self::CircuitBreakInfo(_) => "circuit_break_info",
         }
     }
@@ -317,6 +326,7 @@ impl BitbankInboundMessage {
                 Some(crate::telemetry::safe(&v.sequenceId)),
             ),
             Self::CircuitBreakInfo(v) => (v.timestamp.as_i64(), None),
+            Self::DepthGap | Self::MarketModeGap | Self::TradeGap => (None, None),
         }
     }
 }
@@ -434,6 +444,15 @@ impl BitbankMarketEventConverter {
                     transactions,
                 })
             }
+            BitbankInboundMessage::DepthGap => {
+                self.depth = BitbankDepth::new();
+                self.depth_degraded = true;
+                self.waiting_logged = false;
+                Some(MarketEvent::DepthUpdated {
+                    pair: self.pair.clone(),
+                    depth: MarketDepthSnapshot::empty(),
+                })
+            }
             BitbankInboundMessage::DepthDiff(depth_diff) => {
                 self.depth
                     .insert_diff(depth_diff)
@@ -460,6 +479,12 @@ impl BitbankMarketEventConverter {
                     None
                 }
             }
+            BitbankInboundMessage::TradeGap => Some(MarketEvent::TradeStreamIncomplete {
+                pair: self.pair.clone(),
+            }),
+            BitbankInboundMessage::MarketModeGap => Some(MarketEvent::MarketModeUnavailable {
+                pair: self.pair.clone(),
+            }),
             BitbankInboundMessage::CircuitBreakInfo(info) => Some(MarketEvent::CircuitBreakInfo {
                 pair: self.pair.clone(),
                 info: info.into(),
@@ -2655,6 +2680,10 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                 transactions.last().map(|t| t.executed_at)
             }
             BotEvent::Market(MarketEvent::CircuitBreakInfo { info, .. }) => info.timestamp.as_i64(),
+            BotEvent::Market(
+                MarketEvent::MarketModeUnavailable { .. }
+                | MarketEvent::TradeStreamIncomplete { .. },
+            ) => None,
             BotEvent::User(user) => user.event_time_ms(),
             BotEvent::Custom(_) => None,
         };
@@ -2671,6 +2700,14 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             BotEvent::Market(MarketEvent::CircuitBreakInfo { pair, .. }) => {
                 ("circuit_break_info", Some(crate::telemetry::safe(pair)))
             }
+            BotEvent::Market(MarketEvent::TradeStreamIncomplete { pair }) => (
+                "trade_stream_incomplete",
+                Some(crate::telemetry::safe(pair)),
+            ),
+            BotEvent::Market(MarketEvent::MarketModeUnavailable { pair }) => (
+                "market_mode_unavailable",
+                Some(crate::telemetry::safe(pair)),
+            ),
             BotEvent::User(user) => (user.event_type(), user.pair().map(crate::telemetry::safe)),
             BotEvent::Custom(_) => ("custom", None),
         };
@@ -2690,16 +2727,6 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                         BotEvent::Market(_) => "market_event",
                         BotEvent::User(_) => "user_event",
                         BotEvent::Custom(_) => "custom_event",
-                    };
-                    let event_type = match &entry.event {
-                        BotEvent::Market(MarketEvent::Ticker { .. }) => "ticker",
-                        BotEvent::Market(MarketEvent::Transactions { .. }) => "transactions",
-                        BotEvent::Market(MarketEvent::DepthUpdated { .. }) => "depth",
-                        BotEvent::Market(MarketEvent::CircuitBreakInfo { .. }) => {
-                            "circuit_break_info"
-                        }
-                        BotEvent::User(user) => user.event_type(),
-                        BotEvent::Custom(_) => "custom",
                     };
                     r.record_lazy(kind, || {
                         serde_json::json!({"id":market_id,"input_id":input_id,"type":event_type,

@@ -320,6 +320,14 @@ pub enum MarketEvent {
         pair: String,
         info: MarketCircuitBreakInfo,
     },
+    /// 取引モード通知が欠落した。次の通知で取引モードを確定する。
+    MarketModeUnavailable {
+        pair: String,
+    },
+    /// 公開約定通知が欠落した。取引履歴は完全板から復元できない。
+    TradeStreamIncomplete {
+        pair: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

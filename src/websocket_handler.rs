@@ -6,7 +6,9 @@ use crypto_botters::{
 };
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use tracing::{Instrument, instrument::WithSubscriber};
+use tracing::Instrument;
+
+const GAP_SLOTS: usize = 3;
 
 pub(crate) struct ObservedMessage {
     pub received_at_ms: i64,
@@ -14,16 +16,15 @@ pub(crate) struct ObservedMessage {
     pub message: BitbankInboundMessage,
     pub span: tracing::Span,
 }
-#[derive(Clone)]
 enum CallbackSender {
     Plain(mpsc::Sender<BitbankInboundMessage>),
     Observed(mpsc::Sender<ObservedMessage>),
 }
 impl CallbackSender {
-    fn is_closed(&self) -> bool {
+    async fn closed(&self) {
         match self {
-            Self::Plain(tx) => tx.is_closed(),
-            Self::Observed(tx) => tx.is_closed(),
+            Self::Plain(tx) => tx.closed().await,
+            Self::Observed(tx) => tx.closed().await,
         }
     }
     async fn send(&self, message: ObservedMessage) -> bool {
@@ -38,11 +39,18 @@ struct CallbackState {
     failures: crate::telemetry::Failures,
     last_valid: Option<std::time::Instant>,
     stale: bool,
-    pending: u64,
+    // 通常メッセージが入るまで、同じ種類の欠落通知は重ねて入れない。
+    depth_gap_queued: bool,
+    mode_gap_queued: bool,
+    trade_gap_queued: bool,
+    lost_depth_sequence: Option<u64>,
     connection_epoch: u64,
 }
 
-/// 公開WSを起動する。接続エラーは安全な理由を記録して終了する。
+/// 公開WSを起動し、メッセージをコールバックの受信順に送る。
+///
+/// 配送バッファが満杯になると、板・取引モード・公開約定の欠落を通知する。
+/// 接続エラーは理由を記録して終了する。
 pub async fn run_websocket(
     pair: String,
     client_options: Vec<BitbankOption>,
@@ -87,6 +95,75 @@ async fn run_websocket_inner(
     observation: Option<crate::execution_recording::ExecutionRecorder>,
     stale_after: std::time::Duration,
 ) {
+    // 通常メッセージ128件に加え、板・取引モード・公開約定の欠落通知に1枠ずつ確保する。
+    let (queue_tx, queue_rx) = mpsc::channel(128 + GAP_SLOTS);
+    let state = Arc::new(Mutex::new(CallbackState {
+        failures: crate::telemetry::Failures::new("websocket", &pair),
+        ..Default::default()
+    }));
+    tokio::select! {
+        _ = run_connection(pair, client_options, wsc, queue_tx, state.clone(), observation, stale_after) => {}
+        _ = forward_queue(queue_rx, tx, &state) => {}
+    }
+}
+
+async fn forward_queue(
+    mut queue: mpsc::Receiver<ObservedMessage>,
+    tx: CallbackSender,
+    state: &Mutex<CallbackState>,
+) {
+    loop {
+        let observed = tokio::select! {
+            biased;
+            message = queue.recv() => match message {
+                Some(message) => message,
+                None => return,
+            },
+            _ = tx.closed() => {
+                tracing::info!(event = "feed_stopped", reason_code = "downstream_closed", action = "close_connection");
+                return;
+            },
+        };
+        let started = std::time::Instant::now();
+        let span = observed.span.clone();
+        let delivered = tx.send(observed).instrument(span.clone()).await;
+        span.in_scope(|| {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !delivered && guard.failures.record("receiver_closed") {
+                tracing::debug!(
+                    event = "ws_delivery_closed",
+                    reason = "receiver_closed",
+                    action = "stop_feed",
+                    failure_count = guard.failures.total
+                );
+            } else if delivered
+                && started.elapsed() >= std::time::Duration::from_secs(1)
+                && guard.failures.record("delivery_delayed")
+            {
+                tracing::warn!(
+                    event = "ws_delivery_delayed",
+                    reason_code = "downstream_backpressure",
+                    delivery_wait_ms = started.elapsed().as_millis() as u64,
+                    pending_deliveries = queue.len(),
+                    action = "delivered_after_wait"
+                );
+            }
+        });
+        if !delivered {
+            return;
+        }
+    }
+}
+
+async fn run_connection(
+    pair: String,
+    client_options: Vec<BitbankOption>,
+    wsc: WebSocketConfig,
+    tx: mpsc::Sender<ObservedMessage>,
+    state: Arc<Mutex<CallbackState>>,
+    observation: Option<crate::execution_recording::ExecutionRecorder>,
+    stale_after: std::time::Duration,
+) {
     let _lifetime = crate::telemetry::TaskLifetime("websocket");
     let mut client = Client::new();
     for option in client_options {
@@ -102,10 +179,6 @@ async fn run_websocket_inner(
     .into_iter()
     .map(|channel| format!("{channel}_{pair}"))
     .collect();
-    let state = Arc::new(Mutex::new(CallbackState {
-        failures: crate::telemetry::Failures::new("websocket", &pair),
-        ..Default::default()
-    }));
     let callback_state = state.clone();
     let callback_tx = tx.clone();
     let observer = observation.map(crate::clock_observation::WsObserver::new);
@@ -138,14 +211,6 @@ async fn run_websocket_inner(
     );
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        if tx.is_closed() {
-            tracing::info!(
-                event = "feed_stopped",
-                reason_code = "downstream_closed",
-                action = "close_connection"
-            );
-            return;
-        }
         let current = reconnect.is_reconnecting();
         if current != reconnecting {
             if current {
@@ -169,6 +234,7 @@ async fn run_websocket_inner(
             &mut state.lock().unwrap_or_else(|e| e.into_inner()),
             started,
             stale_after,
+            tx.max_capacity() - tx.capacity(),
         );
     }
 }
@@ -176,6 +242,7 @@ fn check_stale(
     state: &mut CallbackState,
     started: std::time::Instant,
     stale_after: std::time::Duration,
+    pending_deliveries: usize,
 ) {
     let age = state.last_valid.unwrap_or(started).elapsed();
     if age >= stale_after && !state.stale {
@@ -186,7 +253,7 @@ fn check_stale(
             reason_code = "no_valid_input",
             last_valid_age_ms = age.as_millis() as u64,
             stale_after_ms = stale_after.as_millis() as u64,
-            pending_deliveries = state.pending,
+            pending_deliveries,
             action = "observe_only"
         );
     }
@@ -259,24 +326,11 @@ fn source_span(value: &serde_json::Value, received_at_ms: i64) -> tracing::Span 
             .map(crate::telemetry::safe)
     )
 }
-#[cfg(test)]
-fn dispatch_callback(
-    value: serde_json::Value,
-    observer: Option<&crate::clock_observation::WsObserver>,
-    tx: &mpsc::Sender<BitbankInboundMessage>,
-) {
-    dispatch_observed_callback(
-        value,
-        observer,
-        &CallbackSender::Plain(tx.clone()),
-        &Arc::new(Mutex::new(CallbackState::default())),
-    );
-}
 fn dispatch_observed_callback(
     value: serde_json::Value,
     observer: Option<&crate::clock_observation::WsObserver>,
-    tx: &CallbackSender,
-    state: &Arc<Mutex<CallbackState>>,
+    tx: &mpsc::Sender<ObservedMessage>,
+    state: &Mutex<CallbackState>,
 ) {
     let received = crate::clock_observation::ClockObservation::now();
     let span = source_span(&value, (received.unix_us / 1000) as i64);
@@ -289,46 +343,79 @@ fn dispatch_observed_callback(
         Ok(Some((_, message))) => {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             note_valid_input(&mut guard);
-            let connection_epoch = guard.connection_epoch;
-            guard.pending += 1;
-            drop(guard);
-            let tx = tx.clone();
-            let state = state.clone();
-            let observed = ObservedMessage {
-                connection_epoch,
+            // 欠落した板メッセージより古い完全板では、失った更新を復元できない。
+            if let BitbankInboundMessage::DepthWhole(whole) = &message
+                && let Ok(sequence) = whole.sequenceId.parse::<u64>()
+                && guard
+                    .lost_depth_sequence
+                    .is_some_and(|lost| sequence < lost)
+            {
+                return;
+            }
+            let mut observed = ObservedMessage {
+                connection_epoch: guard.connection_epoch,
                 received_at_ms: (received.unix_us / 1000) as i64,
                 message,
                 span: span.clone(),
             };
-            tokio::spawn(
-                async move {
-                    let started = std::time::Instant::now();
-                    let delivered = tx.send(observed).await;
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pending -= 1;
-                    if !delivered && guard.failures.record("receiver_closed") {
-                        tracing::debug!(
-                            event = "ws_delivery_closed",
-                            reason = "receiver_closed",
-                            action = "drop_message",
-                            failure_count = guard.failures.total
-                        );
-                    } else if delivered
-                        && started.elapsed() >= std::time::Duration::from_secs(1)
-                        && guard.failures.record("delivery_delayed")
-                    {
+            // コールバックは逐次実行され、受信側は空き枠を増やすだけ。
+            if tx.capacity() > GAP_SLOTS {
+                if tx.try_send(observed).is_ok() {
+                    guard.depth_gap_queued = false;
+                    guard.mode_gap_queued = false;
+                    guard.trade_gap_queued = false;
+                }
+            } else if !tx.is_closed() {
+                let (queued, gap, action) = match &observed.message {
+                    BitbankInboundMessage::Ticker(_) => {
+                        if guard.failures.record("ticker_buffer_full") {
+                            tracing::warn!(
+                                event = "ws_delivery_failed",
+                                reason_code = "buffer_full",
+                                action = "drop_ticker",
+                                failure_count = guard.failures.total
+                            );
+                        }
+                        return;
+                    }
+                    BitbankInboundMessage::CircuitBreakInfo(_) => (
+                        &mut guard.mode_gap_queued,
+                        BitbankInboundMessage::MarketModeGap,
+                        "invalidate_market_mode",
+                    ),
+                    BitbankInboundMessage::Transactions(_) => (
+                        &mut guard.trade_gap_queued,
+                        BitbankInboundMessage::TradeGap,
+                        "invalidate_trade_stream",
+                    ),
+                    message => {
+                        let sequence = match message {
+                            BitbankInboundMessage::DepthDiff(diff) => diff.s.parse::<u64>().ok(),
+                            BitbankInboundMessage::DepthWhole(whole) => {
+                                whole.sequenceId.parse::<u64>().ok()
+                            }
+                            _ => None,
+                        };
+                        guard.lost_depth_sequence = guard.lost_depth_sequence.max(sequence);
+                        (
+                            &mut guard.depth_gap_queued,
+                            BitbankInboundMessage::DepthGap,
+                            "invalidate_book",
+                        )
+                    }
+                };
+                if !*queued {
+                    observed.message = gap;
+                    if tx.try_send(observed).is_ok() {
+                        *queued = true;
                         tracing::warn!(
-                            event = "ws_delivery_delayed",
-                            reason_code = "downstream_backpressure",
-                            delivery_wait_ms = started.elapsed().as_millis() as u64,
-                            pending_deliveries = guard.pending,
-                            action = "delivered_after_wait"
+                            event = "ws_delivery_failed",
+                            reason_code = "buffer_full",
+                            action
                         );
                     }
                 }
-                .in_current_span()
-                .with_current_subscriber(),
-            );
+            }
         }
         Ok(None) => {
             if value.get(0).and_then(serde_json::Value::as_str) == Some("message") {
@@ -364,13 +451,16 @@ mod tests {
         let _guard = tracing::subscriber::set_default(capture.subscriber());
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
+        let (queue_tx, queue_rx) = mpsc::channel(1 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
         let span = tracing::info_span!("websocket", connection_id = 42);
-        span.in_scope(|| dispatch_callback(
+        span.in_scope(|| dispatch_observed_callback(
             json!(["message",{"room_name":"depth_diff_btc_jpy","message":{"data":{"a":[],"b":[],"t":123,"s":"42"},"secret":"secret-sentinel"}}]),
             None,
-            &tx,
+            &queue_tx,
+            &state,
         ));
-        tokio::task::yield_now().await;
+        forward_queue(queue_rx, CallbackSender::Plain(tx), &state).await;
         assert!(
             capture
                 .events()
@@ -393,10 +483,11 @@ mod tests {
         let m = Memory::default();
         let recorder = ExecutionRecorder::new("ws", json!({}), JsonlSink(m.clone()));
         let observer = WsObserver::new(recorder.clone());
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(2 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
         let raw = json!(["message",{"room_name":"depth_diff_btc_jpy","message":{"data":{"a":[],"b":[],"t":123,"s":"42"}}}]);
-        dispatch_callback(raw.clone(), Some(&observer), &tx);
-        dispatch_callback(raw, Some(&observer), &tx);
+        dispatch_observed_callback(raw.clone(), Some(&observer), &tx, &state);
+        dispatch_observed_callback(raw, Some(&observer), &tx, &state);
         // 容量1の受信先を消費しなくても、両方の時計観測は既に保存済み。
         let records = read_records(std::io::Cursor::new(m.0.lock().unwrap().clone())).unwrap();
         let events: Vec<_> = records
@@ -422,10 +513,10 @@ mod tests {
     async fn observed_input_keeps_callback_context_through_the_queue() {
         let capture = crate::telemetry::tests::Capture::default();
         let _guard = tracing::subscriber::set_default(capture.subscriber());
-        let (tx, mut rx) = mpsc::channel(1);
-        let state = Arc::new(Mutex::new(CallbackState::default()));
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
         let ws = tracing::info_span!("websocket", connection_id = 7, generation = 2);
-        ws.in_scope(|| dispatch_observed_callback(json!(["message",{"room_name":"depth_diff_trx_jpy","message":{"data":{"a":[["100","-1"]],"b":[],"t":123,"s":"42"}}}]), None, &CallbackSender::Observed(tx), &state));
+        ws.in_scope(|| dispatch_observed_callback(json!(["message",{"room_name":"depth_diff_trx_jpy","message":{"data":{"a":[["100","-1"]],"b":[],"t":123,"s":"42"}}}]), None, &tx, &state));
         let observed = rx.recv().await.unwrap();
         let received = observed.received_at_ms;
         observed.span.in_scope(|| {
@@ -452,6 +543,211 @@ mod tests {
         );
         assert!(crate::telemetry::tests::span_field(failed, "input_sequence").is_some());
     }
+    fn snapshot(sequence: &str, asks: serde_json::Value) -> serde_json::Value {
+        json!(["message", {"room_name": "depth_whole_trx_jpy", "message": {
+            "data": {"asks": asks, "bids": [["99","1"]], "timestamp": 120, "sequenceId": sequence,
+                "asks_over": "0", "bids_under": "0", "asks_under": "0", "bids_over": "0",
+                "ask_market": "0", "bid_market": "0"}
+        }}])
+    }
+
+    fn diff(sequence: &str, asks: serde_json::Value, bids: serde_json::Value) -> serde_json::Value {
+        json!(["message", {"room_name": "depth_diff_trx_jpy", "message": {
+            "data": {"a": asks, "b": bids, "t": 123, "s": sequence}
+        }}])
+    }
+
+    fn market_mode(mode: &str) -> serde_json::Value {
+        json!(["message", {"room_name": "circuit_break_info_trx_jpy", "message": {
+            "data": {"mode": mode, "fee_type": "NORMAL", "timestamp": 123}
+        }}])
+    }
+
+    #[tokio::test]
+    async fn backpressure_preserves_delete_before_update_through_book_conversion() {
+        use crate::{
+            bitbank_bot::BitbankMarketEventConverter, depth::Depth, market_event::MarketEvent,
+        };
+
+        let (queue_tx, queue_rx) = mpsc::channel(3 + GAP_SLOTS);
+        let (tx, mut rx) = mpsc::channel(1);
+        let state = Mutex::new(CallbackState::default());
+        let dispatch = |raw| dispatch_observed_callback(raw, None, &queue_tx, &state);
+        dispatch(snapshot("42", json!([["100", "1"], ["102", "1"]])));
+        dispatch(diff("43", json!([["100", "0"]]), json!([])));
+        dispatch(diff("44", json!([]), json!([["100", "1"]])));
+
+        let forward = forward_queue(queue_rx, CallbackSender::Observed(tx), &state);
+        tokio::pin!(forward);
+        // 転送先の1枠を完全板で埋め、削除差分の転送を待たせた状態から読み出す。
+        tokio::select! {
+            biased;
+            _ = &mut forward => panic!("forwarder stopped"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(queue_tx);
+
+        let consume = async {
+            let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
+            let mut best = Vec::new();
+            while let Some(observed) = rx.recv().await {
+                let Some(MarketEvent::DepthUpdated { depth, .. }) =
+                    converter.convert(observed.message).unwrap()
+                else {
+                    panic!("expected depth update");
+                };
+                best.push((*depth.best_ask().unwrap().0, *depth.best_bid().unwrap().0));
+            }
+            assert_eq!(
+                best,
+                vec![
+                    (100.into(), 99.into()),
+                    (102.into(), 99.into()),
+                    (102.into(), 100.into())
+                ]
+            );
+        };
+        tokio::join!(forward, consume);
+    }
+
+    fn paper_engine() -> crate::paper_execution::PaperExecutionEngine {
+        use crate::{
+            order_domain::BalanceSnapshot,
+            paper_execution::{PaperClock, PaperExecutionConfig, PaperExecutionEngine},
+        };
+        PaperExecutionEngine::new(
+            PaperExecutionConfig::bitbank_spot_default("trx_jpy").unwrap(),
+            PaperClock::Realtime,
+            [("jpy", 1000), ("trx", 0)]
+                .into_iter()
+                .map(|(asset, amount)| BalanceSnapshot {
+                    asset: asset.into(),
+                    free_amount: amount.into(),
+                    onhand_amount: amount.into(),
+                    locked_amount: 0.into(),
+                })
+                .collect(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn overflow_invalidates_book_and_lost_market_mode_until_each_recovers() {
+        use crate::{
+            bitbank_bot::BitbankMarketEventConverter,
+            depth::Depth,
+            market_event::MarketEvent,
+            order_domain::{DesiredLimitOrder, OrderSide},
+            paper_execution::{PaperExecutionError, PaperModelUnavailable},
+        };
+
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
+        let dispatch = |raw| dispatch_observed_callback(raw, None, &tx, &state);
+        let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
+        let mut convert = || converter.convert(rx.try_recv().unwrap().message).unwrap();
+
+        let mut engine = paper_engine();
+        let order =
+            || DesiredLimitOrder::limit("trx_jpy".into(), OrderSide::Buy, 1.into(), 99.into());
+
+        dispatch(market_mode("NONE"));
+        engine.apply_market_event(&convert().unwrap());
+        dispatch(snapshot("42", json!([["100", "1"]])));
+        dispatch(diff("43", json!([["100", "0"]]), json!([])));
+        dispatch(diff("44", json!([["101", "1"]]), json!([])));
+        dispatch(market_mode("CIRCUIT_BREAK"));
+        let initial = convert().unwrap();
+        assert!(matches!(&initial, MarketEvent::DepthUpdated { depth, .. } if depth.is_complete()));
+        engine.apply_market_event(&initial);
+        assert!(engine.place_order(order()).is_ok());
+        let gap = convert().unwrap();
+        assert!(matches!(&gap, MarketEvent::DepthUpdated { depth, .. } if !depth.is_complete()));
+        engine.apply_market_event(&gap);
+        assert_eq!(
+            engine.place_order(order()),
+            Err(PaperExecutionError::ExecutionModelUnavailable(
+                PaperModelUnavailable::MissingBook
+            ))
+        );
+        let mode_gap = convert().unwrap();
+        assert!(
+            matches!(&mode_gap, MarketEvent::MarketModeUnavailable { pair } if pair == "trx_jpy")
+        );
+        engine.apply_market_event(&mode_gap);
+
+        dispatch(diff("45", json!([]), json!([["100", "1"]])));
+        assert!(convert().is_none());
+        dispatch(snapshot("43", json!([["100", "1"]])));
+        dispatch(snapshot("44", json!([["101", "1"]])));
+        let recovered = convert().unwrap();
+        assert!(matches!(&recovered, MarketEvent::DepthUpdated { depth, .. }
+            if depth.is_complete() && depth.best_ask().unwrap().0 == &101.into()
+            && depth.best_bid().unwrap().0 == &100.into()));
+        engine.apply_market_event(&recovered);
+        let unavailable = Err(PaperExecutionError::ExecutionModelUnavailable(
+            PaperModelUnavailable::UnsupportedMarketMode,
+        ));
+        assert_eq!(engine.place_order(order()), unavailable);
+        dispatch(market_mode("CIRCUIT_BREAK"));
+        engine.apply_market_event(&convert().unwrap());
+        assert_eq!(engine.place_order(order()), unavailable);
+        dispatch(market_mode("NONE"));
+        engine.apply_market_event(&convert().unwrap());
+        assert!(engine.place_order(order()).is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn overflow_of_public_trades_stops_paper_settlement_even_after_full_depth() {
+        use crate::{
+            bitbank_bot::BitbankMarketEventConverter,
+            market_event::MarketEvent,
+            order_domain::{DesiredLimitOrder, OrderSide},
+            paper_execution::PaperExecutionError,
+        };
+
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
+        let state = Mutex::new(CallbackState::default());
+        let dispatch = |raw| dispatch_observed_callback(raw, None, &tx, &state);
+        let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
+        let mut convert = || {
+            converter
+                .convert(rx.try_recv().unwrap().message)
+                .unwrap()
+                .unwrap()
+        };
+        let mut engine = paper_engine();
+        let order =
+            || DesiredLimitOrder::limit("trx_jpy".into(), OrderSide::Buy, 1.into(), 99.into());
+
+        dispatch(snapshot("42", json!([["100", "1"]])));
+        dispatch(
+            json!(["message", {"room_name": "transactions_trx_jpy", "message": {
+                "data": {"transactions": [{"transaction_id": 1, "side": "sell", "price": "99",
+                    "amount": "2", "executed_at": 123}]}
+            }}]),
+        );
+        engine.apply_market_event(&convert());
+        assert!(engine.place_order(order()).is_ok());
+        let gap = convert();
+        assert!(matches!(&gap, MarketEvent::TradeStreamIncomplete { pair } if pair == "trx_jpy"));
+        engine.apply_market_event(&gap);
+
+        dispatch(snapshot("43", json!([["100", "1"]])));
+        engine.apply_market_event(&convert());
+        assert_eq!(
+            engine.place_order(order()),
+            Err(PaperExecutionError::InvalidTradeStream)
+        );
+        assert_eq!(
+            engine.advance_trade_watermark(i64::MAX),
+            Err(PaperExecutionError::InvalidTradeStream)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn decoder_reports_missing_fields_and_stale_recovery_once_per_transition() {
         let capture = crate::telemetry::tests::Capture::default();
@@ -461,8 +757,8 @@ mod tests {
         let mut state = CallbackState::default();
         log_decode_failure(&error, &value, &mut state.failures);
         let started = std::time::Instant::now() - std::time::Duration::from_secs(31);
-        check_stale(&mut state, started, std::time::Duration::from_secs(30));
-        check_stale(&mut state, started, std::time::Duration::from_secs(30));
+        check_stale(&mut state, started, std::time::Duration::from_secs(30), 0);
+        check_stale(&mut state, started, std::time::Duration::from_secs(30), 0);
         note_valid_input(&mut state);
         let events = capture.events();
         let failed = events
@@ -634,6 +930,7 @@ pub(crate) async fn run_simulation_websocket(
                     &mut monitor_state.lock().unwrap_or_else(|e| e.into_inner()),
                     started,
                     stale_after,
+                    0,
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

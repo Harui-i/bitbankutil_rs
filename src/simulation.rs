@@ -508,6 +508,11 @@ impl<C: Send + 'static> SimulationDriver<C> {
                 false,
             ),
             BitbankInboundMessage::Transactions(_) => (0, None, false),
+            BitbankInboundMessage::DepthGap
+            | BitbankInboundMessage::MarketModeGap
+            | BitbankInboundMessage::TradeGap => {
+                return Err("Bitbank WebSocket input gap".into());
+            }
         };
         if let Some(book_seq) = book_seq {
             let key = (stream.clone(), pair.clone(), whole, book_seq);
@@ -613,6 +618,10 @@ impl<C: Send + 'static> SimulationDriver<C> {
                             .ok_or("invalid ticker timestamp")?,
                         MarketEvent::CircuitBreakInfo { info, .. } => {
                             info.timestamp.as_i64().ok_or("invalid mode timestamp")?
+                        }
+                        MarketEvent::MarketModeUnavailable { .. }
+                        | MarketEvent::TradeStreamIncomplete { .. } => {
+                            return Err("Bitbank WebSocket input gap".into());
                         }
                         _ => unreachable!(),
                     };
