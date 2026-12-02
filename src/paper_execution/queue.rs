@@ -78,6 +78,7 @@ pub struct PaperQueueDiagnostics {
 pub(super) struct QueueModel {
     book: Option<Book>,
     observed_mode: Option<String>,
+    mode_unavailable: bool,
     // 数量/自注文を持つ価格だけを約定検索する。
     levels: BTreeMap<LevelKey, Level>,
     // 空の価格にも最終表示数量を残す。再受付で消化済み数量を復活させない。
@@ -100,6 +101,14 @@ pub(super) struct AllocationPlan {
 impl QueueModel {
     pub fn observed_mode(&self) -> Option<String> {
         self.observed_mode.clone()
+    }
+    pub fn assumes_normal_mode(&self, assume_normal: bool) -> bool {
+        assume_normal && !self.mode_unavailable && self.observed_mode.is_none()
+    }
+    pub fn invalidate_mode(&mut self) {
+        self.observed_mode = None;
+        self.mode_unavailable = true;
+        self.issue("market mode notification missing");
     }
     pub fn evidence(&self) -> Option<PaperBookEvidence> {
         self.book.as_ref().map(|b| b.evidence.clone())
@@ -125,6 +134,7 @@ impl QueueModel {
             .collect()
     }
     pub fn observe_mode(&mut self, mode: &str) {
+        self.mode_unavailable = false;
         self.observed_mode = Some(mode.to_owned());
         if mode != "NONE" {
             self.issue("unsupported trading mode observed");
@@ -260,7 +270,9 @@ impl QueueModel {
         let mode_ok = self
             .observed_mode
             .as_deref()
-            .map_or(assume_normal, |mode| mode == "NONE");
+            .map_or(self.assumes_normal_mode(assume_normal), |mode| {
+                mode == "NONE"
+            });
         if !mode_ok {
             return Err(PaperRejectReason::ExecutionModelUnavailable(
                 PaperModelUnavailable::UnsupportedMarketMode,

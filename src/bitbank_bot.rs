@@ -297,6 +297,8 @@ pub enum BitbankInboundMessage {
     /// WebSocket の配送欠落。次の完全板から復元をやり直す。
     DepthGap,
     CircuitBreakInfo(BitbankCircuitBreakInfo),
+    /// 取引モード通知の配送欠落。次の通知で取引モードを確定する。
+    MarketModeGap,
 }
 
 impl BitbankInboundMessage {
@@ -307,6 +309,7 @@ impl BitbankInboundMessage {
             Self::DepthDiff(_) => "depth_diff",
             Self::DepthWhole(_) => "depth_whole",
             Self::DepthGap => "depth_gap",
+            Self::MarketModeGap => "market_mode_gap",
             Self::CircuitBreakInfo(_) => "circuit_break_info",
         }
     }
@@ -320,7 +323,7 @@ impl BitbankInboundMessage {
                 Some(crate::telemetry::safe(&v.sequenceId)),
             ),
             Self::CircuitBreakInfo(v) => (v.timestamp.as_i64(), None),
-            Self::DepthGap => (None, None),
+            Self::DepthGap | Self::MarketModeGap => (None, None),
         }
     }
 }
@@ -473,6 +476,9 @@ impl BitbankMarketEventConverter {
                     None
                 }
             }
+            BitbankInboundMessage::MarketModeGap => Some(MarketEvent::MarketModeUnavailable {
+                pair: self.pair.clone(),
+            }),
             BitbankInboundMessage::CircuitBreakInfo(info) => Some(MarketEvent::CircuitBreakInfo {
                 pair: self.pair.clone(),
                 info: info.into(),
@@ -2668,6 +2674,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                 transactions.last().map(|t| t.executed_at)
             }
             BotEvent::Market(MarketEvent::CircuitBreakInfo { info, .. }) => info.timestamp.as_i64(),
+            BotEvent::Market(MarketEvent::MarketModeUnavailable { .. }) => None,
             BotEvent::User(user) => user.event_time_ms(),
             BotEvent::Custom(_) => None,
         };
@@ -2684,6 +2691,10 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             BotEvent::Market(MarketEvent::CircuitBreakInfo { pair, .. }) => {
                 ("circuit_break_info", Some(crate::telemetry::safe(pair)))
             }
+            BotEvent::Market(MarketEvent::MarketModeUnavailable { pair }) => (
+                "market_mode_unavailable",
+                Some(crate::telemetry::safe(pair)),
+            ),
             BotEvent::User(user) => (user.event_type(), user.pair().map(crate::telemetry::safe)),
             BotEvent::Custom(_) => ("custom", None),
         };
@@ -2710,6 +2721,9 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                         BotEvent::Market(MarketEvent::DepthUpdated { .. }) => "depth",
                         BotEvent::Market(MarketEvent::CircuitBreakInfo { .. }) => {
                             "circuit_break_info"
+                        }
+                        BotEvent::Market(MarketEvent::MarketModeUnavailable { .. }) => {
+                            "market_mode_unavailable"
                         }
                         BotEvent::User(user) => user.event_type(),
                         BotEvent::Custom(_) => "custom",

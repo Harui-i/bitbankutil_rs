@@ -480,7 +480,7 @@ impl PaperExecutionEngine {
                 "order_id":order_id,"model":self.execution_model(),"book":evidence,
                 "activation_exchange_ms":exchange_now,"activation_local_ms":self.config.time_model.local_to_exchange_ms(0).ok().and_then(|d|exchange_now.checked_sub(d)),"effective_after_exchange_ms":self.time_floor,
                 "book_age_ms":exchange_now.checked_sub(evidence.exchange_at_ms),
-                "normal_mode_assumed":self.config.assume_normal_mode && self.queue_model.observed_mode().is_none(),"observed_market_mode":self.queue_model.observed_mode(),
+                "normal_mode_assumed":self.queue_model.assumes_normal_mode(self.config.assume_normal_mode),"observed_market_mode":self.queue_model.observed_mode(),
             }));
         }
         self.open_orders.insert(
@@ -671,6 +671,11 @@ impl PaperExecutionEngine {
             if let Some(recorder) = &self.recorder {
                 recorder.record_lazy("paper_queue_book", || serde_json::json!({"model":self.execution_model(),"book":self.queue_model.evidence(),"issues":self.queue_model.issues}));
             }
+        }
+        if let MarketEvent::MarketModeUnavailable { pair } = event
+            && pair == &self.config.pair
+        {
+            self.queue_model.invalidate_mode();
         }
         if let MarketEvent::CircuitBreakInfo { pair, info } = event
             && pair == &self.config.pair
@@ -1053,8 +1058,9 @@ impl PaperExecutionEngine {
             queue_diagnostics: self.queue_diagnostics(),
             model_issues: self.queue_model.issues.clone(),
             observed_market_mode: self.queue_model.observed_mode(),
-            normal_mode_assumed: self.config.assume_normal_mode
-                && self.queue_model.observed_mode().is_none(),
+            normal_mode_assumed: self
+                .queue_model
+                .assumes_normal_mode(self.config.assume_normal_mode),
             time_model: self.config.time_model,
             watermark_ms: self.watermark_ms,
             max_trade_delay_ms: self.max_trade_delay_ms,
@@ -1115,7 +1121,7 @@ impl PaperExecutionEngine {
             "book_age_ms":self.queue_model.evidence().and_then(|b| self.exchange_now_ms().ok()?.checked_sub(b.exchange_at_ms)),
             "model_issues":self.queue_model.issues,
             "observed_market_mode":self.queue_model.observed_mode(),
-            "normal_mode_assumed":self.config.assume_normal_mode && self.queue_model.observed_mode().is_none(),
+            "normal_mode_assumed":self.queue_model.assumes_normal_mode(self.config.assume_normal_mode),
             "time_model":self.config.time_model,"clock":self.clock,"watermark_ms":self.watermark_ms,
             "max_trade_delay_ms":self.max_trade_delay_ms,
             "buffered_trades":self.buffered_trades.len(),"pending_cancellations":self.cancel_at.len(),

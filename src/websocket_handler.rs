@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
+const GAP_SLOTS: usize = 2;
+
 pub(crate) struct ObservedMessage {
     pub received_at_ms: i64,
     pub connection_epoch: u64,
@@ -37,15 +39,17 @@ struct CallbackState {
     failures: crate::telemetry::Failures,
     last_valid: Option<std::time::Instant>,
     stale: bool,
-    // 直近にキューへ入れた項目が欠落通知なら、続く欠落もその通知に含める。
-    gap_queued: bool,
+    // 通常メッセージが入るまで、同じ種類の欠落通知は重ねて入れない。
+    depth_gap_queued: bool,
+    mode_gap_queued: bool,
     lost_depth_sequence: Option<u64>,
     connection_epoch: u64,
 }
 
 /// 公開WSを起動し、メッセージをコールバックの受信順に送る。
 ///
-/// 配送バッファが満杯になると `BitbankInboundMessage::DepthGap` で欠落を通知する。
+/// 配送バッファが満杯になると `BitbankInboundMessage::DepthGap` または
+/// `BitbankInboundMessage::MarketModeGap` で欠落を通知する。
 /// 接続エラーは理由を記録して終了する。
 pub async fn run_websocket(
     pair: String,
@@ -91,8 +95,8 @@ async fn run_websocket_inner(
     observation: Option<crate::execution_recording::ExecutionRecorder>,
     stale_after: std::time::Duration,
 ) {
-    // 通常メッセージ128件に加え、満杯時の欠落通知用に1枠を確保する。
-    let (queue_tx, queue_rx) = mpsc::channel(129);
+    // 通常メッセージ128件に加え、板と取引モードの欠落通知に1枠ずつ確保する。
+    let (queue_tx, queue_rx) = mpsc::channel(128 + GAP_SLOTS);
     let state = Arc::new(Mutex::new(CallbackState {
         failures: crate::telemetry::Failures::new("websocket", &pair),
         ..Default::default()
@@ -355,30 +359,46 @@ fn dispatch_observed_callback(
                 span: span.clone(),
             };
             // コールバックは逐次実行され、受信側は空き枠を増やすだけ。
-            if tx.capacity() > 1 {
+            if tx.capacity() > GAP_SLOTS {
                 if tx.try_send(observed).is_ok() {
-                    guard.gap_queued = false;
+                    guard.depth_gap_queued = false;
+                    guard.mode_gap_queued = false;
                 }
             } else if !tx.is_closed() {
-                let sequence = match &observed.message {
-                    BitbankInboundMessage::DepthDiff(diff) => diff.s.parse::<u64>().ok(),
-                    BitbankInboundMessage::DepthWhole(whole) => {
-                        whole.sequenceId.parse::<u64>().ok()
-                    }
-                    _ => None,
+                let (queued, gap, action) = if matches!(
+                    &observed.message,
+                    BitbankInboundMessage::CircuitBreakInfo(_)
+                ) {
+                    (
+                        &mut guard.mode_gap_queued,
+                        BitbankInboundMessage::MarketModeGap,
+                        "invalidate_market_mode",
+                    )
+                } else {
+                    let sequence = match &observed.message {
+                        BitbankInboundMessage::DepthDiff(diff) => diff.s.parse::<u64>().ok(),
+                        BitbankInboundMessage::DepthWhole(whole) => {
+                            whole.sequenceId.parse::<u64>().ok()
+                        }
+                        _ => None,
+                    };
+                    guard.lost_depth_sequence = guard.lost_depth_sequence.max(sequence);
+                    (
+                        &mut guard.depth_gap_queued,
+                        BitbankInboundMessage::DepthGap,
+                        "invalidate_book",
+                    )
                 };
-                guard.lost_depth_sequence = guard.lost_depth_sequence.max(sequence);
-                if guard.gap_queued {
-                    return;
-                }
-                observed.message = BitbankInboundMessage::DepthGap;
-                if tx.try_send(observed).is_ok() {
-                    guard.gap_queued = true;
-                    tracing::warn!(
-                        event = "ws_delivery_failed",
-                        reason_code = "buffer_full",
-                        action = "invalidate_book"
-                    );
+                if !*queued {
+                    observed.message = gap;
+                    if tx.try_send(observed).is_ok() {
+                        *queued = true;
+                        tracing::warn!(
+                            event = "ws_delivery_failed",
+                            reason_code = "buffer_full",
+                            action
+                        );
+                    }
                 }
             }
         }
@@ -416,7 +436,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(capture.subscriber());
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
-        let (queue_tx, queue_rx) = mpsc::channel(2);
+        let (queue_tx, queue_rx) = mpsc::channel(1 + GAP_SLOTS);
         let state = Mutex::new(CallbackState::default());
         let span = tracing::info_span!("websocket", connection_id = 42);
         span.in_scope(|| dispatch_observed_callback(
@@ -448,7 +468,7 @@ mod tests {
         let m = Memory::default();
         let recorder = ExecutionRecorder::new("ws", json!({}), JsonlSink(m.clone()));
         let observer = WsObserver::new(recorder.clone());
-        let (tx, mut rx) = mpsc::channel(3);
+        let (tx, mut rx) = mpsc::channel(2 + GAP_SLOTS);
         let state = Mutex::new(CallbackState::default());
         let raw = json!(["message",{"room_name":"depth_diff_btc_jpy","message":{"data":{"a":[],"b":[],"t":123,"s":"42"}}}]);
         dispatch_observed_callback(raw.clone(), Some(&observer), &tx, &state);
@@ -478,7 +498,7 @@ mod tests {
     async fn observed_input_keeps_callback_context_through_the_queue() {
         let capture = crate::telemetry::tests::Capture::default();
         let _guard = tracing::subscriber::set_default(capture.subscriber());
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
         let state = Mutex::new(CallbackState::default());
         let ws = tracing::info_span!("websocket", connection_id = 7, generation = 2);
         ws.in_scope(|| dispatch_observed_callback(json!(["message",{"room_name":"depth_diff_trx_jpy","message":{"data":{"a":[["100","-1"]],"b":[],"t":123,"s":"42"}}}]), None, &tx, &state));
@@ -522,13 +542,19 @@ mod tests {
         }}])
     }
 
+    fn market_mode(mode: &str) -> serde_json::Value {
+        json!(["message", {"room_name": "circuit_break_info_trx_jpy", "message": {
+            "data": {"mode": mode, "fee_type": "NORMAL", "timestamp": 123}
+        }}])
+    }
+
     #[tokio::test]
     async fn backpressure_preserves_delete_before_update_through_book_conversion() {
         use crate::{
             bitbank_bot::BitbankMarketEventConverter, depth::Depth, market_event::MarketEvent,
         };
 
-        let (queue_tx, queue_rx) = mpsc::channel(4);
+        let (queue_tx, queue_rx) = mpsc::channel(3 + GAP_SLOTS);
         let (tx, mut rx) = mpsc::channel(1);
         let state = Mutex::new(CallbackState::default());
         let dispatch = |raw| dispatch_observed_callback(raw, None, &queue_tx, &state);
@@ -570,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_marks_gap_and_waits_for_snapshot_covering_lost_diff() {
+    fn overflow_invalidates_book_and_lost_market_mode_until_each_recovers() {
         use crate::{
             bitbank_bot::BitbankMarketEventConverter,
             depth::Depth,
@@ -582,7 +608,7 @@ mod tests {
             },
         };
 
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(1 + GAP_SLOTS);
         let state = Mutex::new(CallbackState::default());
         let dispatch = |raw| dispatch_observed_callback(raw, None, &tx, &state);
         let mut converter = BitbankMarketEventConverter::new("trx_jpy".into());
@@ -606,9 +632,12 @@ mod tests {
         let order =
             || DesiredLimitOrder::limit("trx_jpy".into(), OrderSide::Buy, 1.into(), 99.into());
 
+        dispatch(market_mode("NONE"));
+        engine.apply_market_event(&convert().unwrap());
         dispatch(snapshot("42", json!([["100", "1"]])));
         dispatch(diff("43", json!([["100", "0"]]), json!([])));
         dispatch(diff("44", json!([["101", "1"]]), json!([])));
+        dispatch(market_mode("CIRCUIT_BREAK"));
         let initial = convert().unwrap();
         assert!(matches!(&initial, MarketEvent::DepthUpdated { depth, .. } if depth.is_complete()));
         engine.apply_market_event(&initial);
@@ -622,6 +651,11 @@ mod tests {
                 PaperModelUnavailable::MissingBook
             ))
         );
+        let mode_gap = convert().unwrap();
+        assert!(
+            matches!(&mode_gap, MarketEvent::MarketModeUnavailable { pair } if pair == "trx_jpy")
+        );
+        engine.apply_market_event(&mode_gap);
 
         dispatch(diff("45", json!([]), json!([["100", "1"]])));
         assert!(convert().is_none());
@@ -632,6 +666,15 @@ mod tests {
             if depth.is_complete() && depth.best_ask().unwrap().0 == &101.into()
             && depth.best_bid().unwrap().0 == &100.into()));
         engine.apply_market_event(&recovered);
+        let unavailable = Err(PaperExecutionError::ExecutionModelUnavailable(
+            PaperModelUnavailable::UnsupportedMarketMode,
+        ));
+        assert_eq!(engine.place_order(order()), unavailable);
+        dispatch(market_mode("CIRCUIT_BREAK"));
+        engine.apply_market_event(&convert().unwrap());
+        assert_eq!(engine.place_order(order()), unavailable);
+        dispatch(market_mode("NONE"));
+        engine.apply_market_event(&convert().unwrap());
         assert!(engine.place_order(order()).is_ok());
         assert!(rx.try_recv().is_err());
     }

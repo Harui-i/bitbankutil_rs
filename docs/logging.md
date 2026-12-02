@@ -163,7 +163,7 @@ REST/WSの変換失敗は `missing_field` / `invalid_type` / `unknown_variant` �
 
 ## 入力欠損・復旧・ログ量
 
-live trading と realtime paper の公開 WS では、メッセージを受信順に転送します。転送用バッファが満杯になると `ws_delivery_failed`（`reason_code=buffer_full`）を記録し、該当ペアに未完成の板を `DepthUpdated` で通知します。板の復元は、欠落した板メッセージ以上のシーケンスを持つ完全板から再開します。realtime paper ではこの間の新規注文を `MissingBook` で拒否します。
+live trading と realtime paper の公開 WS では、メッセージを受信順に転送します。転送用バッファが満杯になると `ws_delivery_failed`（`reason_code=buffer_full`）を記録します。板の欠落は未完成の `DepthUpdated` で通知し、欠落した板メッセージ以上のシーケンスを持つ完全板から復元します。realtime paper は板の復元まで新規注文を `MissingBook` で拒否します。取引モード通知の欠落は `MarketModeUnavailable` で通知し、次の取引モード通知を受け取るまで、完全板が復元されても新規注文を `UnsupportedMarketMode` で拒否します。
 
 `market_conversion_failed` は `action=drop_message` を持ちます。板検証失敗時は直前の板を保持した事実と、最後の板時刻を記録します。`market_feed_state=degraded` から、検証に成功した全体板で `ready` へ戻ります。この状態は運用上の観測で、既存の売買・板適用方針を変更しません。`market_input_recovered` は同じ入力種別で再び変換に成功した意味で、板全体の再同期を保証しません。
 

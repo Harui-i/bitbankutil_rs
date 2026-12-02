@@ -21,6 +21,9 @@ enum StoredEvent {
         pair: String,
         info: MarketCircuitBreakInfo,
     },
+    MarketModeUnavailable {
+        pair: String,
+    },
 }
 impl StoredEvent {
     fn encode(event: &MarketEvent, books: &mut BTreeMap<String, MarketDepthSnapshot>) -> Self {
@@ -37,6 +40,9 @@ impl StoredEvent {
                 pair: pair.clone(),
                 info: info.clone(),
             },
+            MarketEvent::MarketModeUnavailable { pair } => {
+                Self::MarketModeUnavailable { pair: pair.clone() }
+            }
             MarketEvent::DepthUpdated { pair, depth } => {
                 let stored = depth.store(books.get(pair));
                 books.insert(pair.clone(), depth.clone());
@@ -57,6 +63,7 @@ impl StoredEvent {
                 MarketEvent::Transactions { pair, transactions }
             }
             Self::Circuit { pair, info } => MarketEvent::CircuitBreakInfo { pair, info },
+            Self::MarketModeUnavailable { pair } => MarketEvent::MarketModeUnavailable { pair },
             Self::Depth { pair, depth } => {
                 let depth = MarketDepthSnapshot::restore(depth, books.get(&pair))?;
                 books.insert(pair.clone(), depth.clone());
