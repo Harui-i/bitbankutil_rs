@@ -14,7 +14,10 @@ use crate::{
     book_units::{Price, Quantity},
     order_domain::{BalanceSnapshot, OpenOrder, OrderId, OrderSide, OrderType},
     trading_venue::{AccountSnapshot, TradingVenue, TradingVenueError},
-    user_event::{OrderStatus, UserEvent, UserOrderUpdate, UserStreamResyncReason, UserStreamStatus, UserTrade},
+    user_event::{
+        OrderStatus, UserEvent, UserOrderUpdate, UserStreamResyncReason, UserStreamStatus,
+        UserTrade,
+    },
 };
 
 /// [`AccountState`] の保持上限設定。
@@ -148,6 +151,7 @@ pub struct AccountState {
     last_event_at_ms: Option<i64>,
     revision: u64,
     next_sync_token: u64,
+    last_completed_sync_token: u64,
     active_syncs: BTreeMap<u64, InFlightSync>,
 }
 
@@ -179,6 +183,7 @@ impl AccountState {
             last_event_at_ms: None,
             revision: 0,
             next_sync_token: 1,
+            last_completed_sync_token: 0,
             active_syncs: BTreeMap::new(),
         }
     }
@@ -377,9 +382,13 @@ impl AccountState {
         synced_at_ms: Option<i64>,
     ) {
         let Some(in_flight) = self.active_syncs.remove(&token.0) else {
-            self.apply_snapshot(pair, snapshot, synced_at_ms);
             return;
         };
+        if token.0 < self.last_completed_sync_token {
+            // より新しい同期が既に完了しているため、古いスナップショットで巻き戻さない。
+            return;
+        }
+        self.last_completed_sync_token = token.0;
 
         self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
 
@@ -654,6 +663,7 @@ fn status_reason(status: &UserStreamStatus) -> Option<UserStreamResyncReason> {
 #[derive(Debug, Clone)]
 pub struct AccountStateHandle {
     inner: Arc<RwLock<AccountState>>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for AccountStateHandle {
@@ -700,6 +710,7 @@ impl AccountStateHandle {
     pub fn with_config(config: AccountStateConfig) -> Self {
         Self {
             inner: Arc::new(RwLock::new(AccountState::with_config(config))),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -815,8 +826,18 @@ impl AccountStateHandle {
 
     /// [`TradingVenue::account_snapshot`] を呼び出して指定ペアを同期する。
     ///
-    /// 同期リクエスト中（in-flight）に届いた [`UserEvent`] はスナップショット適用後に自動でリプレイされる。
+    /// 同一ハンドルに対する並行同期は直列化され、古いスナップショットによる後勝ち上書きを防ぐ。
+    /// 同期リクエスト中（in-flight）に届いた [`UserEvent`] はスナップショット適用後に整合処理される。
     pub async fn sync<V: TradingVenue>(
+        &self,
+        venue: &V,
+        pair: &str,
+    ) -> Result<AccountSnapshot, TradingVenueError> {
+        let _lock = self.sync_lock.lock().await;
+        self.sync_locked(venue, pair).await
+    }
+
+    async fn sync_locked<V: TradingVenue>(
         &self,
         venue: &V,
         pair: &str,
@@ -853,7 +874,11 @@ impl AccountStateHandle {
         if self.is_pair_synced(pair) {
             return Ok(false);
         }
-        self.sync(venue, pair).await?;
+        let _lock = self.sync_lock.lock().await;
+        if self.is_pair_synced(pair) {
+            return Ok(false);
+        }
+        self.sync_locked(venue, pair).await?;
         Ok(true)
     }
 }
@@ -1025,10 +1050,7 @@ mod tests {
             ]),
             Some(500),
         );
-        assert_eq!(
-            state.balance("jpy").unwrap().free_amount,
-            literal("500000")
-        );
+        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("500000"));
         assert_eq!(state.balance("btc").unwrap().onhand_amount, literal("0.2"));
 
         // Trades deduplicate by trade_id and enforce max_recent_trades
@@ -1052,7 +1074,10 @@ mod tests {
         assert!(state.needs_resync());
         assert!(!state.stream_connected());
 
-        state.apply_user_event(&UserEvent::StreamStatus(UserStreamStatus::Connected), Some(10));
+        state.apply_user_event(
+            &UserEvent::StreamStatus(UserStreamStatus::Connected),
+            Some(10),
+        );
         assert!(state.stream_connected());
         assert_eq!(state.sync_state(), AccountSyncState::Unsynced);
 
@@ -1121,7 +1146,10 @@ mod tests {
 
         // In-flight Trade only (no order/balance mutation) allows transition to Synced
         let clean_token = state.begin_sync();
-        state.apply_user_event(&UserEvent::Trade(vec![sample_trade(50, 1, "btc_jpy")]), Some(100));
+        state.apply_user_event(
+            &UserEvent::Trade(vec![sample_trade(50, 1, "btc_jpy")]),
+            Some(100),
+        );
         let clean_snapshot = AccountSnapshot {
             open_orders: vec![],
             balances: vec![sample_balance("jpy", "500000", "0", "500000")],
@@ -1152,9 +1180,15 @@ mod tests {
 
         let newer_snapshot = AccountSnapshot {
             open_orders: vec![
-                sample_order_update(99, "btc_jpy", OrderStatus::PartiallyFilled, Some("0.5"), "0.5")
-                    .to_open_order()
-                    .unwrap(),
+                sample_order_update(
+                    99,
+                    "btc_jpy",
+                    OrderStatus::PartiallyFilled,
+                    Some("0.5"),
+                    "0.5",
+                )
+                .to_open_order()
+                .unwrap(),
             ],
             balances: vec![sample_balance("jpy", "450000", "50000", "500000")],
             query: None,
@@ -1238,7 +1272,10 @@ mod tests {
                 Box::pin(std::future::pending())
             }
 
-            fn place_order(&self, _request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder> {
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
 
@@ -1262,5 +1299,101 @@ mod tests {
         }
         // Dropping the pending future cancels the sync token
         assert_eq!(handle.read(AccountState::active_sync_count), 0);
+    }
+
+    #[tokio::test]
+    async fn overlapping_syncs_are_serialized_and_superseded_token_is_ignored() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::{Mutex, Notify};
+
+        // 1. Low-level AccountState ignores superseded older token completions
+        let mut state = AccountState::new();
+        let older = state.begin_sync();
+        let newer = state.begin_sync();
+        let newer_snap = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("jpy", "900", "0", "900")],
+            query: None,
+        };
+        let older_snap = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("jpy", "100", "0", "100")],
+            query: None,
+        };
+        state.finish_sync(newer, "btc_jpy", &newer_snap, Some(200));
+        state.finish_sync(older, "btc_jpy", &older_snap, Some(100));
+        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("900"));
+        assert!(state.is_pair_synced("btc_jpy"));
+
+        // 2. AccountStateHandle serializes concurrent sync/ensure_synced calls
+        #[derive(Clone)]
+        struct GatedVenue {
+            calls: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            snapshots: Arc<Mutex<Vec<AccountSnapshot>>>,
+        }
+
+        impl TradingVenue for GatedVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let started = self.started.clone();
+                let release = self.release.clone();
+                let snapshots = self.snapshots.clone();
+                Box::pin(async move {
+                    if idx == 0 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(snapshots.lock().await.remove(0))
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        let venue = GatedVenue {
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            snapshots: Arc::new(Mutex::new(vec![newer_snap])),
+        };
+        let handle = AccountStateHandle::new();
+
+        let h1 = handle.clone();
+        let v1 = venue.clone();
+        let t1 = tokio::spawn(async move { h1.sync(&v1, "btc_jpy").await });
+        venue.started.notified().await;
+
+        // Second caller calling ensure_synced waits for t1 and skips redundant REST call
+        let h2 = handle.clone();
+        let v2 = venue.clone();
+        let t2 = tokio::spawn(async move { h2.ensure_synced(&v2, "btc_jpy").await });
+        tokio::task::yield_now().await;
+        assert_eq!(venue.calls.load(Ordering::SeqCst), 1);
+
+        venue.release.notify_one();
+        t1.await.unwrap().unwrap();
+        let ran_second = t2.await.unwrap().unwrap();
+        assert!(!ran_second);
+        assert_eq!(venue.calls.load(Ordering::SeqCst), 1);
+        assert!(handle.is_pair_synced("btc_jpy"));
     }
 }

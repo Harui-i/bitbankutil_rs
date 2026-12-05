@@ -2246,8 +2246,14 @@ mod tests {
         .with_auto_account_sync(vec!["btc_jpy".into()]);
 
         // Trigger initial auto-sync and place an order
-        runner.process(10, None, BotEvent::Custom(())).await.unwrap();
-        assert_eq!(runner.account_state().sync_state(), AccountSyncState::Synced);
+        runner
+            .process(10, None, BotEvent::Custom(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.account_state().sync_state(),
+            AccountSyncState::Synced
+        );
         assert!(runner.account_state().is_pair_synced("btc_jpy"));
         assert_eq!(runner.account_state().open_orders("btc_jpy").len(), 1);
         assert!(runner.strategy.as_ref().unwrap().observed_open_on_order_new);
@@ -2293,7 +2299,9 @@ mod tests {
         use crate::trading_venue::{
             AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
         };
-        use crate::user_event::{OrderStatus, UserOrderUpdate, UserStreamResyncReason, UserStreamStatus};
+        use crate::user_event::{
+            OrderStatus, UserOrderUpdate, UserStreamResyncReason, UserStreamStatus,
+        };
         use std::sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -2315,7 +2323,10 @@ mod tests {
                 Box::pin(async move { next.map_err(|()| TradingVenueError::Unavailable) })
             }
 
-            fn place_order(&self, _request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder> {
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
 
@@ -2398,7 +2409,10 @@ mod tests {
         .with_auto_account_sync(vec!["btc_jpy".into()]);
 
         // 1. Initial sync on first event
-        runner.process(10, None, BotEvent::Custom(())).await.unwrap();
+        runner
+            .process(10, None, BotEvent::Custom(()))
+            .await
+            .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(runner.account_state().is_pair_synced("btc_jpy"));
 
@@ -2424,7 +2438,11 @@ mod tests {
             triggered_at: None,
         };
         runner
-            .process(20, None, BotEvent::User(UserEvent::OrderNew(vec![order_update])))
+            .process(
+                20,
+                None,
+                BotEvent::User(UserEvent::OrderNew(vec![order_update])),
+            )
             .await
             .unwrap();
         assert!(runner.strategy.as_ref().unwrap().saw_order_in_handler);
@@ -2488,7 +2506,10 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
-            fn place_order(&self, _request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder> {
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
             fn cancel_orders<'a>(
@@ -2535,6 +2556,117 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(runner.account_state().needs_resync());
+    }
+
+    #[tokio::test]
+    async fn bot_runner_retries_auto_sync_after_ambiguous_in_flight_event() {
+        use crate::order_domain::{BalanceSnapshot, OrderId, OrderType};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{OrderStatus, UserOrderUpdate};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct AmbiguousOnceVenue {
+            calls: Arc<AtomicUsize>,
+            account_state: Arc<std::sync::Mutex<Option<crate::account_state::AccountStateHandle>>>,
+        }
+
+        impl TradingVenue for AmbiguousOnceVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                let handle = self.account_state.lock().unwrap().clone();
+                Box::pin(async move {
+                    if attempt == 0
+                        && let Some(h) = handle
+                    {
+                        // Simulate an order event arriving while the first snapshot is in-flight
+                        h.apply_user_event(
+                            &UserEvent::OrderNew(vec![UserOrderUpdate {
+                                order_id: OrderId(55),
+                                pair: "btc_jpy".into(),
+                                side: OrderSide::Buy,
+                                order_type: OrderType::Limit,
+                                status: OrderStatus::Unfilled,
+                                start_amount: Some(literal("0.1")),
+                                remaining_amount: Some(literal("0.1")),
+                                executed_amount: literal("0"),
+                                price: Some(literal("5000000")),
+                                average_price: literal("0"),
+                                trigger_price: None,
+                                post_only: Some(true),
+                                user_cancelable: true,
+                                ordered_at: 10,
+                                executed_at: None,
+                                canceled_at: None,
+                                expire_at: None,
+                                triggered_at: None,
+                            }]),
+                            Some(10),
+                        );
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<AmbiguousOnceVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, AmbiguousOnceVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let holder = Arc::new(std::sync::Mutex::new(None));
+        let venue = AmbiguousOnceVenue {
+            calls: calls.clone(),
+            account_state: holder.clone(),
+        };
+        let mut runner = BotRunner::new(Noop, venue).with_auto_account_sync(vec!["btc_jpy".into()]);
+        *holder.lock().unwrap() = Some(runner.account_state().clone());
+
+        runner
+            .process(10, None, BotEvent::Custom(()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
     }
 }
 
@@ -2780,33 +2912,67 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                 && self.auto_sync_pending
                 && !self.auto_sync_pairs.is_empty()
             {
+                const MAX_AMBIGUOUS_SYNC_ATTEMPTS: usize = 3;
                 self.auto_sync_pending = false;
                 let venue = self.venue.strategy_view();
                 let account_state = self.account_state.clone();
                 let pairs = self.auto_sync_pairs.clone();
                 self.pending_sync = Some(Box::pin(
                     async move {
-                        for pair in pairs {
-                            tracing::debug!(
-                                event = "account_state_sync_started",
-                                pair = %crate::telemetry::safe(&pair)
-                            );
-                            match account_state.sync(&venue, &pair).await {
-                                Ok(_) => {
-                                    tracing::debug!(
-                                        event = "account_state_sync_finished",
-                                        pair = %crate::telemetry::safe(&pair)
-                                    );
-                                }
-                                Err(err) => {
-                                    let (reason_code, _, _) = crate::error_diagnostics::venue(&err);
-                                    tracing::warn!(
-                                        event = "account_state_sync_failed",
-                                        pair = %crate::telemetry::safe(&pair),
-                                        reason_code,
-                                        action = "keep_unsynced"
-                                    );
-                                    break;
+                        'pairs: for pair in pairs {
+                            for attempt in 1..=MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                                tracing::debug!(
+                                    event = "account_state_sync_started",
+                                    pair = %crate::telemetry::safe(&pair),
+                                    attempt
+                                );
+                                match account_state.sync(&venue, &pair).await {
+                                    Ok(_) if account_state.is_pair_synced(&pair) => {
+                                        tracing::debug!(
+                                            event = "account_state_sync_finished",
+                                            pair = %crate::telemetry::safe(&pair),
+                                            attempt
+                                        );
+                                        continue 'pairs;
+                                    }
+                                    Ok(_) => {
+                                        if attempt < MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                                            tracing::debug!(
+                                                event = "account_state_sync_retrying",
+                                                pair = %crate::telemetry::safe(&pair),
+                                                attempt,
+                                                max_attempts = MAX_AMBIGUOUS_SYNC_ATTEMPTS,
+                                                reason_code = "ambiguous_in_flight_events"
+                                            );
+                                            if !replay {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(
+                                                        50 * attempt as u64,
+                                                    ),
+                                                )
+                                                .await;
+                                            }
+                                            continue;
+                                        }
+                                        tracing::warn!(
+                                            event = "account_state_sync_failed",
+                                            pair = %crate::telemetry::safe(&pair),
+                                            reason_code = "ambiguous_in_flight_events",
+                                            action = "keep_unsynced"
+                                        );
+                                        break 'pairs;
+                                    }
+                                    Err(err) => {
+                                        let (reason_code, _, _) =
+                                            crate::error_diagnostics::venue(&err);
+                                        tracing::warn!(
+                                            event = "account_state_sync_failed",
+                                            pair = %crate::telemetry::safe(&pair),
+                                            reason_code,
+                                            action = "keep_unsynced"
+                                        );
+                                        break 'pairs;
+                                    }
                                 }
                             }
                         }
