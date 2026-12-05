@@ -144,15 +144,25 @@ pub trait BotStrategy<V: TradingVenue = NoTradingVenue>: Send + 'static {
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 }
 
+#[derive(Clone)]
+struct LiveUserEventObserver {
+    account_state: crate::account_state::AccountStateHandle,
+    auto_sync_enabled: bool,
+    auto_sync_trigger: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
 /// 送信開始時のローカル時刻を保持する入力窓口。
 /// 遅延Paperでは外部入力もこの時刻まで戦略へ公開しない。
 pub struct BotEventSender<C> {
     tx: mpsc::Sender<(i64, BotEvent<C>, tracing::Span)>,
+    user_observer: Option<LiveUserEventObserver>,
 }
 impl<C> Clone for BotEventSender<C> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
+            user_observer: self.user_observer.clone(),
         }
     }
 }
@@ -170,6 +180,28 @@ impl<C> BotEventSender<C> {
         received_at_ms: i64,
         event: BotEvent<C>,
     ) -> Result<(), mpsc::error::SendError<BotEvent<C>>> {
+        if !self.tx.is_closed()
+            && let (Some(observer), BotEvent::User(user_event)) = (&self.user_observer, &event)
+        {
+            observer
+                .account_state
+                .apply_user_event(user_event, Some(received_at_ms));
+            if observer.auto_sync_enabled
+                && matches!(
+                    user_event,
+                    UserEvent::StreamStatus(
+                        crate::user_event::UserStreamStatus::Connected
+                            | crate::user_event::UserStreamStatus::Reconnected { .. }
+                            | crate::user_event::UserStreamStatus::EventDropped { .. }
+                    )
+                )
+            {
+                observer
+                    .auto_sync_trigger
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                observer.wake.notify_one();
+            }
+        }
         self.tx
             .send((received_at_ms, event, tracing::Span::current()))
             .await
@@ -238,15 +270,24 @@ where
     S: BotStrategy<V>,
 {
     let (tx, mut event_rx) = mpsc::channel(buffer);
-    let event_tx = BotEventSender { tx };
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let run_id = crate::telemetry::next_id();
     let run_span = tracing::info_span!("bot", run_id);
     let handle_span = run_span.clone();
+    let auto_sync_enabled = !auto_sync_pairs.is_empty();
     let mut runner = BotRunner::new(strategy, venue)
         .with_account_state_config(account_state_config)
         .with_auto_account_sync(auto_sync_pairs);
     let account_state = runner.account_state().clone();
+    let event_tx = BotEventSender {
+        tx,
+        user_observer: Some(LiveUserEventObserver {
+            account_state: account_state.clone(),
+            auto_sync_enabled,
+            auto_sync_trigger: runner.auto_sync_trigger.clone(),
+            wake: runner.wake.clone(),
+        }),
+    };
     let join_handle = tokio::spawn(async move {
         let _lifetime = crate::telemetry::TaskLifetime("bot");
         tracing::info!(event = "bot_started", library_version = env!("CARGO_PKG_VERSION"));
@@ -286,7 +327,7 @@ where
                     let _source = delivery_span.enter();
                     tracing::debug!(event = "bot_input_received", received_at_ms = received,
                         processed_at_ms = crate::execution_recording::timestamp_ms());
-                    if let Err(err) = runner.ingest(None, event, true, None, false) {
+                    if let Err(err) = runner.ingest_inner(None, event, true, None, false, false) {
                         runner.venue().mark_market_incomplete("bot input failed");
                         runner.record_settlement();
                         tracing::error!(event = "bot_failed", stage = "input", reason_code = err.reason_code(), action = "stop_bot");
@@ -1778,7 +1819,10 @@ mod tests {
     async fn forward_bitbank_messages_emits_market_events() {
         let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
         let (tx, mut event_rx) = mpsc::channel::<(i64, BotEvent, tracing::Span)>(4);
-        let event_tx = BotEventSender { tx };
+        let event_tx = BotEventSender {
+            tx,
+            user_observer: None,
+        };
 
         inbound_tx
             .send(BitbankInboundMessage::Ticker(BitbankTickerResponse {
@@ -2774,6 +2818,128 @@ mod tests {
             literal("0.5")
         );
     }
+
+    #[tokio::test]
+    async fn live_actor_reconciles_channel_queued_user_events_during_handler_wait() {
+        use crate::order_domain::BalanceSnapshot;
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct LiveMockVenue;
+        impl TradingVenue for LiveMockVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                Box::pin(async {
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("900"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("900"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct BlockingStrategy {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            synced_done: Arc<Notify>,
+        }
+
+        impl BotStrategy<LiveMockVenue> for BlockingStrategy {
+            type CustomEvent = ();
+            type Error = String;
+
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                ctx: &BotContext<Self::CustomEvent, LiveMockVenue>,
+            ) -> Result<(), Self::Error> {
+                if matches!(event, BotEvent::Custom(())) {
+                    self.entered.notify_one();
+                    // Wait until an older BalanceUpdated is pushed into the MPSC channel
+                    self.release.notified().await;
+                    // Perform sync while the older BalanceUpdated is still sitting in event_rx
+                    ctx.account_state()
+                        .sync(ctx.venue(), "btc_jpy")
+                        .await
+                        .map_err(|e| format!("{e:?}"))?;
+                    self.synced_done.notify_one();
+                }
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let synced_done = Arc::new(Notify::new());
+        let runtime = BitbankBotBuilder::new(
+            BlockingStrategy {
+                entered: entered.clone(),
+                release: release.clone(),
+                synced_done: synced_done.clone(),
+            },
+            LiveMockVenue,
+        )
+        .spawn();
+
+        let account_state = runtime.account_state().clone();
+        let sender = runtime.event_sender();
+        sender.send(BotEvent::Custom(())).await.unwrap();
+        entered.notified().await;
+
+        // While handler is suspended (event_rx.recv() disabled), send an older BalanceUpdated.
+        // LiveUserEventObserver applies it immediately before it sits in the MPSC channel.
+        sender
+            .send(BotEvent::User(UserEvent::BalanceUpdated(vec![
+                BalanceSnapshot {
+                    asset: "jpy".into(),
+                    free_amount: literal("100"),
+                    locked_amount: literal("0"),
+                    onhand_amount: literal("100"),
+                },
+            ])))
+            .await
+            .unwrap();
+        assert_eq!(
+            account_state.balance("jpy").unwrap().free_amount,
+            literal("100")
+        );
+
+        // Allow handler to run sync() -> gets newer balance 900, then exits and drains event_rx.
+        release.notify_one();
+        synced_done.notified().await;
+        runtime.shutdown().await.unwrap();
+
+        // The older BalanceUpdated drained from event_rx must NOT overwrite the newer 900 snapshot.
+        assert_eq!(
+            account_state.balance("jpy").unwrap().free_amount,
+            literal("900")
+        );
+        assert!(account_state.is_pair_synced("btc_jpy"));
+    }
 }
 
 /// 記録セッション内の入力を識別するセッションIDとsequence。
@@ -2873,6 +3039,7 @@ pub struct BotRunner<S: BotStrategy<V>, V: TradingVenue> {
     account_state: crate::account_state::AccountStateHandle,
     auto_sync_pairs: Vec<String>,
     auto_sync_pending: bool,
+    auto_sync_trigger: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pending_sync: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     last_time: Option<i64>,
     simulation_mode: bool,
@@ -2904,6 +3071,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             account_state: crate::account_state::AccountStateHandle::new(),
             auto_sync_pairs: Vec::new(),
             auto_sync_pending: false,
+            auto_sync_trigger: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_sync: None,
             last_time: None,
             simulation_mode: false,
@@ -3034,6 +3202,12 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
     }
     fn poll_auto_sync(&mut self, waker: &std::task::Waker, replay: bool) {
         loop {
+            if self
+                .auto_sync_trigger
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.auto_sync_pending = true;
+            }
             if self.pending_sync.is_none()
                 && self.auto_sync_pending
                 && !self.auto_sync_pairs.is_empty()
@@ -3270,6 +3444,24 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         inherited_market_id: Option<u64>,
         derived: bool,
     ) -> Result<(), BotRunError<S::Error>> {
+        self.ingest_inner(
+            input_id,
+            event,
+            recovery,
+            inherited_market_id,
+            derived,
+            true,
+        )
+    }
+    fn ingest_inner(
+        &mut self,
+        input_id: Option<InputId>,
+        event: BotEvent<S::CustomEvent>,
+        recovery: bool,
+        inherited_market_id: Option<u64>,
+        derived: bool,
+        observe_user: bool,
+    ) -> Result<(), BotRunError<S::Error>> {
         self.ensure_delivery_capacity(1)?;
         let recorder = self.venue.recorder();
         let market_id = if matches!(event, BotEvent::Market(_)) {
@@ -3302,7 +3494,9 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             }
             Ok::<(), BotRunError<S::Error>>(())
         })?;
-        self.observe_user_event(&event, received_at_ms);
+        if observe_user {
+            self.observe_user_event(&event, received_at_ms);
+        }
         self.delivery.push_back(QueuedEvent {
             source_span: tracing::Span::current(),
             received_at_ms,
@@ -3719,7 +3913,10 @@ fn spawn_simulation_actor<S: BotStrategy<V>, V: TradingVenue>(
     auto_sync_pairs: Vec<String>,
 ) -> BotHandle<S::CustomEvent> {
     let (tx, mut event_rx) = mpsc::channel(buffer);
-    let event_tx = BotEventSender { tx };
+    let event_tx = BotEventSender {
+        tx,
+        user_observer: None,
+    };
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let run_id = crate::telemetry::next_id();
     let span = tracing::info_span!("bot", run_id, mode = "simulation");
