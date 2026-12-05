@@ -2668,6 +2668,112 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(runner.account_state().is_pair_synced("btc_jpy"));
     }
+
+    #[tokio::test]
+    async fn bot_runner_reconciles_queued_user_events_before_auto_sync_completes() {
+        use crate::order_domain::{BalanceSnapshot, OpenOrder, OrderId, OrderType};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{OrderStatus, UserOrderUpdate};
+
+        #[derive(Clone)]
+        struct SnapshotVenue;
+        impl TradingVenue for SnapshotVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                Box::pin(async {
+                    Ok(AccountSnapshot {
+                        open_orders: vec![OpenOrder {
+                            order_id: OrderId(88),
+                            pair: "btc_jpy".into(),
+                            side: OrderSide::Buy,
+                            order_type: OrderType::Limit,
+                            remaining_amount: literal("0.5"),
+                            price: Some(literal("5000000")),
+                            post_only: Some(true),
+                        }],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("750"),
+                            locked_amount: literal("250"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<SnapshotVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, SnapshotVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let mut runner =
+            BotRunner::new(Noop, SnapshotVenue).with_auto_account_sync(vec!["btc_jpy".into()]);
+
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::OrderNew(vec![UserOrderUpdate {
+                    order_id: OrderId(88),
+                    pair: "btc_jpy".into(),
+                    side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                    status: OrderStatus::Unfilled,
+                    start_amount: Some(literal("1.0")),
+                    remaining_amount: Some(literal("1.0")),
+                    executed_amount: literal("0"),
+                    price: Some(literal("5000000")),
+                    average_price: literal("0"),
+                    trigger_price: None,
+                    post_only: Some(true),
+                    user_cancelable: true,
+                    ordered_at: 5,
+                    executed_at: None,
+                    canceled_at: None,
+                    expire_at: None,
+                    triggered_at: None,
+                }])),
+            )
+            .await
+            .unwrap();
+
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+        assert_eq!(
+            runner
+                .account_state()
+                .open_order(OrderId(88))
+                .unwrap()
+                .remaining_amount(),
+            literal("0.5")
+        );
+    }
 }
 
 /// 記録セッション内の入力を識別するセッションIDとsequence。
@@ -2867,6 +2973,24 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             .min()
             .map(|t| self.last_time.map_or(t, |now| now.max(t)))
     }
+    fn observe_user_event(&mut self, event: &BotEvent<S::CustomEvent>, received_at_ms: i64) {
+        if let BotEvent::User(user_event) = event {
+            self.account_state
+                .apply_user_event(user_event, Some(received_at_ms));
+            if !self.auto_sync_pairs.is_empty()
+                && matches!(
+                    user_event,
+                    UserEvent::StreamStatus(
+                        crate::user_event::UserStreamStatus::Connected
+                            | crate::user_event::UserStreamStatus::Reconnected { .. }
+                            | crate::user_event::UserStreamStatus::EventDropped { .. }
+                    )
+                )
+            {
+                self.auto_sync_pending = true;
+            }
+        }
+    }
     pub(crate) fn drain_venue_user_events(
         &mut self,
         recovery: bool,
@@ -2894,10 +3018,12 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                     })
                 });
             }
+            let event = BotEvent::User(user_event);
+            self.observe_user_event(&event, received_at_ms);
             self.delivery.push_back(QueuedEvent {
                 source_span: tracing::Span::current(),
                 received_at_ms,
-                event: BotEvent::User(user_event),
+                event,
                 input_id: None,
                 market_id: None,
                 derived: false,
@@ -3176,6 +3302,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             }
             Ok::<(), BotRunError<S::Error>>(())
         })?;
+        self.observe_user_event(&event, received_at_ms);
         self.delivery.push_back(QueuedEvent {
             source_span: tracing::Span::current(),
             received_at_ms,
@@ -3214,6 +3341,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             }))
             });
         }
+        self.observe_user_event(&event, received_at_ms);
         self.delivery.push_back(QueuedEvent {
             source_span: tracing::Span::current(),
             received_at_ms,
@@ -3365,22 +3493,6 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             return Err(BotRunError::Stopped);
         }
         let entry = self.delivery.pop_front().unwrap();
-        if let BotEvent::User(user_event) = &entry.event {
-            self.account_state
-                .apply_user_event(user_event, Some(entry.received_at_ms));
-            if !self.auto_sync_pairs.is_empty()
-                && matches!(
-                    user_event,
-                    UserEvent::StreamStatus(
-                        crate::user_event::UserStreamStatus::Connected
-                            | crate::user_event::UserStreamStatus::Reconnected { .. }
-                            | crate::user_event::UserStreamStatus::EventDropped { .. }
-                    )
-                )
-            {
-                self.auto_sync_pending = true;
-            }
-        }
         self.derived_count = next_count;
         let pending = std::sync::Arc::new(std::sync::Mutex::new(Pending {
             queue: Default::default(),
