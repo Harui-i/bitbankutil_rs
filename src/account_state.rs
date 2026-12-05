@@ -361,8 +361,14 @@ impl AccountState {
         token
     }
 
-    /// [`Self::begin_sync`] で開始したスナップショット同期を完了し、
-    /// スナップショット適用後に同期中の in-flight イベントをリプレイする。
+    /// [`Self::begin_sync`] で開始したスナップショット同期を完了する。
+    ///
+    /// スナップショット適用後、同期中（in-flight）に届いたイベントを整合処理する：
+    /// - `Trade` / `StreamStatus` はそのまま適用する。
+    /// - 注文更新は、スナップショット上の既存注文の残数量を増やす巻き戻しを防ぎつつベストエフォート適用する。
+    /// - 残高更新はスナップショット採取との前後判定ができないため、スナップショット残高を巻き戻さない。
+    /// - 同期中に注文・残高の更新イベントが割り込んだ場合、スナップショットとの厳密な鮮度順序を
+    ///   保証できないため `Synced` にせず `Unsynced`（要再同期）を維持する。
     pub fn finish_sync(
         &mut self,
         token: SyncToken,
@@ -377,14 +383,45 @@ impl AccountState {
 
         self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
 
+        let mut in_flight_mutated = false;
         for (event, ts) in &in_flight.events {
-            self.apply_user_event_inner(event, *ts, false);
+            match event {
+                UserEvent::OrderNew(updates) | UserEvent::OrderUpdated(updates) => {
+                    in_flight_mutated = true;
+                    for update in updates {
+                        self.apply_in_flight_order_update(update);
+                    }
+                    if let Some(ts) = ts {
+                        self.last_event_at_ms = Some(*ts);
+                    }
+                }
+                UserEvent::OrderInvalidated(order_ids) => {
+                    in_flight_mutated = true;
+                    for order_id in order_ids {
+                        self.open_orders.remove(order_id);
+                    }
+                    if let Some(ts) = ts {
+                        self.last_event_at_ms = Some(*ts);
+                    }
+                }
+                UserEvent::BalanceUpdated(_) => {
+                    // `asset_update` にはスナップショット採取との前後関係を示すバージョンが無いため、
+                    // 返却された REST スナップショット残高を古い通知で上書きしない。
+                    in_flight_mutated = true;
+                    if let Some(ts) = ts {
+                        self.last_event_at_ms = Some(*ts);
+                    }
+                }
+                UserEvent::Trade(_) | UserEvent::StreamStatus(_) => {
+                    self.apply_user_event_inner(event, *ts, false);
+                }
+            }
         }
 
         if let Some(reason) = in_flight.resync_reason {
             self.sync_state = AccountSyncState::NeedsResync { reason };
             self.synced_pairs.remove(pair);
-        } else if in_flight.overflowed {
+        } else if in_flight.overflowed || in_flight_mutated {
             self.sync_state = AccountSyncState::Unsynced;
             self.synced_pairs.remove(pair);
         } else {
@@ -499,6 +536,11 @@ impl AccountState {
     }
 
     fn apply_order_update(&mut self, update: &UserOrderUpdate) {
+        if update.status.is_terminal() {
+            self.open_orders.remove(&update.order_id);
+            self.record_closed_order(update);
+            return;
+        }
         if let Some(open) = update.to_open_order() {
             // 既に終端状態として観測済みの注文をオープンへ巻き戻さない。
             if self.closed_order(update.order_id).is_some() {
@@ -519,9 +561,21 @@ impl AccountState {
                 },
             );
         } else {
+            // オープン状態だが remaining_amount 欠落・非正で OpenOrder として表現できない更新。
+            // 終端ではないため closed_order には記録せず、後続の有効なオープン更新を受け入れる。
             self.open_orders.remove(&update.order_id);
-            self.record_closed_order(update);
         }
+    }
+
+    fn apply_in_flight_order_update(&mut self, update: &UserOrderUpdate) {
+        if let Some(open) = update.to_open_order()
+            && let Some(existing) = self.open_orders.get(&update.order_id)
+            && open.remaining_amount > existing.order.remaining_amount
+        {
+            // スナップショットより残数量が増える更新は、スナップショット採取前の古い通知なので無視する。
+            return;
+        }
+        self.apply_order_update(update);
     }
 
     fn record_closed_order(&mut self, update: &UserOrderUpdate) {
@@ -1062,17 +1116,31 @@ mod tests {
     }
 
     #[test]
-    fn replays_in_flight_events_on_finish_sync_and_preserves_resync_interruptions() {
+    fn reconciles_in_flight_events_without_rolling_back_newer_snapshot() {
         let mut state = AccountState::new();
-        let token = state.begin_sync();
 
-        // Events arrive while snapshot HTTP call is in-flight
+        // In-flight Trade only (no order/balance mutation) allows transition to Synced
+        let clean_token = state.begin_sync();
+        state.apply_user_event(&UserEvent::Trade(vec![sample_trade(50, 1, "btc_jpy")]), Some(100));
+        let clean_snapshot = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("jpy", "500000", "0", "500000")],
+            query: None,
+        };
+        state.finish_sync(clean_token, "btc_jpy", &clean_snapshot, Some(105));
+        assert!(state.is_pair_synced("btc_jpy"));
+        assert_eq!(state.recent_trades().len(), 1);
+
+        // Stale in-flight OrderNew (remaining 1.0) and BalanceUpdated must not roll back
+        // a newer REST snapshot (remaining 0.5, jpy free 450000), and freshness cannot be proven
+        // so sync_state stays Unsynced (needs_resync() == true).
+        let token = state.begin_sync();
         state.apply_user_event(
             &UserEvent::OrderNew(vec![sample_order_update(
                 99,
                 "btc_jpy",
                 OrderStatus::Unfilled,
-                Some("0.2"),
+                Some("1.0"),
                 "0",
             )]),
             Some(110),
@@ -1082,17 +1150,25 @@ mod tests {
             Some(120),
         );
 
-        // Snapshot taken before order 99 was placed
-        let older_snapshot = AccountSnapshot {
-            open_orders: vec![],
-            balances: vec![sample_balance("jpy", "500000", "0", "500000")],
+        let newer_snapshot = AccountSnapshot {
+            open_orders: vec![
+                sample_order_update(99, "btc_jpy", OrderStatus::PartiallyFilled, Some("0.5"), "0.5")
+                    .to_open_order()
+                    .unwrap(),
+            ],
+            balances: vec![sample_balance("jpy", "450000", "50000", "500000")],
             query: None,
         };
-        state.finish_sync(token, "btc_jpy", &older_snapshot, Some(130));
+        state.finish_sync(token, "btc_jpy", &newer_snapshot, Some(130));
 
-        assert!(state.is_pair_synced("btc_jpy"));
-        assert!(state.open_order(OrderId(99)).is_some());
-        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("400000"));
+        assert_eq!(state.sync_state(), AccountSyncState::Unsynced);
+        assert!(state.needs_resync());
+        assert!(!state.is_pair_synced("btc_jpy"));
+        assert_eq!(
+            state.open_order(OrderId(99)).unwrap().remaining_amount(),
+            literal("0.5")
+        );
+        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("450000"));
         assert_eq!(state.active_sync_count(), 0);
 
         // If EventDropped happens during sync, finish_sync keeps NeedsResync
@@ -1103,7 +1179,7 @@ mod tests {
             }),
             Some(200),
         );
-        state.finish_sync(token2, "btc_jpy", &older_snapshot, Some(210));
+        state.finish_sync(token2, "btc_jpy", &newer_snapshot, Some(210));
         assert_eq!(
             state.sync_state(),
             AccountSyncState::NeedsResync {
@@ -1111,6 +1187,42 @@ mod tests {
             }
         );
         assert!(!state.is_pair_synced("btc_jpy"));
+    }
+
+    #[test]
+    fn non_terminal_order_without_remaining_amount_does_not_create_closed_tombstone() {
+        let mut state = AccountState::new();
+
+        // Open status but missing remaining_amount -> not representable as OpenOrder,
+        // must NOT be recorded in recent_closed_orders.
+        state.apply_user_event(
+            &UserEvent::OrderNew(vec![sample_order_update(
+                77,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                None,
+                "0",
+            )]),
+            Some(100),
+        );
+        assert!(state.open_order(OrderId(77)).is_none());
+        assert!(state.closed_order(OrderId(77)).is_none());
+
+        // Subsequent valid open update for the same order_id must be accepted.
+        state.apply_user_event(
+            &UserEvent::OrderUpdated(vec![sample_order_update(
+                77,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(110),
+        );
+        assert_eq!(
+            state.open_order(OrderId(77)).unwrap().remaining_amount(),
+            literal("0.2")
+        );
     }
 
     #[tokio::test]
