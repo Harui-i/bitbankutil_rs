@@ -1,5 +1,21 @@
 # 変更履歴
 
+## 0.10.0
+
+### 互換性に影響する変更
+
+- `BotEvent` に `User`、`MarketEvent` に `MarketModeUnavailable` と `TradeStreamIncomplete`、`BitbankInboundMessage` に `DepthGap`、`MarketModeGap`、`TradeGap` を追加しました。これらの型を網羅する `match` には、新しいバリアントの処理を追加してください。
+
+### 追加
+
+- live trading・paper trading・backtest の戦略で、現物の注文・約定・残高を共通の `BotEvent::User` として受け取れます。通知は既定で無効です。ボットでは `BitbankBotBuilder::with_user_events()`、backtest では `PaperTradingVenue::with_user_events()` または `OwnedPaperExecution::with_user_events()` で有効にしてください。
+- `bitbank/private` の収録ログを元の受信時刻順に再生できます。live trading で `UserEvent::StreamStatus::requires_resync()` が真になる状態通知を受け取った場合は、REST API で口座状態を照合してください。
+
+### 修正
+
+- Bitbank の公開 WebSocket の受信順を板の復元まで維持します。板通知が欠落した場合は次の完全板から復元し、取引モード通知が欠落した場合は次の通知までモードを未確定にします。公開約定が欠落した場合は、該当ペアの paper trading の約定確定を停止します。
+- Private Stream のトークン再取得時に一時的な障害が起きた場合は再試行します。
+
 ## 0.9.0
 
 ### 互換性に影響する変更
