@@ -1,0 +1,1154 @@
+//! Private Stream（[`UserEvent`]）と [`AccountSnapshot`] を組み合わせて、
+//! 現在のオープン注文・注文詳細・残高・直近約定・同期状態をローカルにキャッシュするモジュール。
+//!
+//! live trading・paper trading・offline replay のすべてで共通の [`UserEvent`] を適用できる。
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    sync::{Arc, RwLock},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    book_units::{Price, Quantity},
+    order_domain::{BalanceSnapshot, OpenOrder, OrderId, OrderSide, OrderType},
+    trading_venue::{AccountSnapshot, TradingVenue, TradingVenueError},
+    user_event::{OrderStatus, UserEvent, UserOrderUpdate, UserStreamResyncReason, UserStreamStatus, UserTrade},
+};
+
+/// [`AccountState`] の保持上限設定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountStateConfig {
+    /// 保持する直近約定履歴（[`UserTrade`]）の最大件数。`0` の場合は保持しない。
+    pub max_recent_trades: usize,
+    /// 保持する直近の終端注文（全約定・取消済み [`UserOrderUpdate`]）の最大件数。`0` の場合は保持しない。
+    pub max_recent_closed_orders: usize,
+    /// スナップショット同期中（in-flight）にバッファリングするユーザーイベントの最大件数。
+    /// 上限を超えた場合、同期完了後に未同期扱いへ戻して再同期を促す。
+    pub max_in_flight_events: usize,
+}
+
+impl Default for AccountStateConfig {
+    fn default() -> Self {
+        Self {
+            max_recent_trades: 256,
+            max_recent_closed_orders: 256,
+            max_in_flight_events: 1024,
+        }
+    }
+}
+
+/// アカウント状態キャッシュの同期状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccountSyncState {
+    /// まだスナップショット同期が完了していない。
+    Unsynced,
+    /// スナップショット同期済みで、以降のイベントを欠落なく追従中。
+    Synced,
+    /// ストリームの再接続・イベント欠落・切断などにより、REST スナップショットとの再同期が必要。
+    NeedsResync { reason: UserStreamResyncReason },
+}
+
+/// キャッシュが追跡しているオープン注文。
+///
+/// REST の [`AccountSnapshot`] と Private Stream の [`UserOrderUpdate`] の両方から更新される。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedOrder {
+    /// 共通のオープン注文情報。
+    pub order: OpenOrder,
+    /// Private Stream（`OrderNew` / `OrderUpdated`）から得られた詳細情報。
+    /// REST スナップショットのみから取り込んだ直後は `None`。
+    pub detail: Option<UserOrderUpdate>,
+}
+
+impl TrackedOrder {
+    pub fn order_id(&self) -> OrderId {
+        self.order.order_id
+    }
+
+    pub fn pair(&self) -> &str {
+        &self.order.pair
+    }
+
+    pub fn side(&self) -> OrderSide {
+        self.order.side
+    }
+
+    pub fn order_type(&self) -> OrderType {
+        self.order.order_type
+    }
+
+    pub fn remaining_amount(&self) -> Quantity {
+        self.order.remaining_amount
+    }
+
+    pub fn price(&self) -> Option<Price> {
+        self.order.price
+    }
+
+    pub fn post_only(&self) -> Option<bool> {
+        self.order.post_only
+    }
+
+    pub fn status(&self) -> Option<OrderStatus> {
+        self.detail.as_ref().map(|d| d.status)
+    }
+
+    pub fn executed_amount(&self) -> Option<Quantity> {
+        self.detail.as_ref().map(|d| d.executed_amount)
+    }
+
+    pub fn average_price(&self) -> Option<Price> {
+        self.detail.as_ref().map(|d| d.average_price)
+    }
+
+    pub fn to_open_order(&self) -> OpenOrder {
+        self.order.clone()
+    }
+}
+
+/// [`AccountState::begin_sync`] が発行する in-flight 同期トークン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SyncToken(u64);
+
+#[derive(Debug, Clone)]
+struct InFlightSync {
+    events: Vec<(UserEvent, Option<i64>)>,
+    resync_reason: Option<UserStreamResyncReason>,
+    overflowed: bool,
+}
+
+impl InFlightSync {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            resync_reason: None,
+            overflowed: false,
+        }
+    }
+}
+
+/// Private Stream（[`UserEvent`]）と REST [`AccountSnapshot`] から構築されるローカル状態キャッシュ。
+///
+/// 純粋なデータ構造として単体利用でき、[`AccountStateHandle`] を介して
+/// [`crate::bitbank_bot::BotRunner`] / [`crate::bitbank_bot::BotContext`] からも共有される。
+#[derive(Debug, Clone)]
+pub struct AccountState {
+    config: AccountStateConfig,
+    open_orders: BTreeMap<OrderId, TrackedOrder>,
+    recent_closed_orders: VecDeque<UserOrderUpdate>,
+    balances: BTreeMap<String, BalanceSnapshot>,
+    recent_trades: VecDeque<UserTrade>,
+    recent_trade_ids: HashSet<u64>,
+    sync_state: AccountSyncState,
+    stream_connected: bool,
+    synced_pairs: BTreeSet<String>,
+    last_synced_at_ms: Option<i64>,
+    last_event_at_ms: Option<i64>,
+    revision: u64,
+    next_sync_token: u64,
+    active_syncs: BTreeMap<u64, InFlightSync>,
+}
+
+impl Default for AccountState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AccountState {
+    /// 既定設定で空の [`AccountState`] を作成する。
+    pub fn new() -> Self {
+        Self::with_config(AccountStateConfig::default())
+    }
+
+    /// 指定設定で空の [`AccountState`] を作成する。
+    pub fn with_config(config: AccountStateConfig) -> Self {
+        Self {
+            config,
+            open_orders: BTreeMap::new(),
+            recent_closed_orders: VecDeque::new(),
+            balances: BTreeMap::new(),
+            recent_trades: VecDeque::new(),
+            recent_trade_ids: HashSet::new(),
+            sync_state: AccountSyncState::Unsynced,
+            stream_connected: false,
+            synced_pairs: BTreeSet::new(),
+            last_synced_at_ms: None,
+            last_event_at_ms: None,
+            revision: 0,
+            next_sync_token: 1,
+            active_syncs: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &AccountStateConfig {
+        &self.config
+    }
+
+    /// すべてのオープン注文を [`OpenOrder`] として返す。
+    pub fn open_orders(&self) -> Vec<OpenOrder> {
+        self.open_orders
+            .values()
+            .map(TrackedOrder::to_open_order)
+            .collect()
+    }
+
+    /// 指定ペアのオープン注文を [`OpenOrder`] として返す。
+    pub fn open_orders_for_pair(&self, pair: &str) -> Vec<OpenOrder> {
+        self.open_orders
+            .values()
+            .filter(|o| o.order.pair == pair)
+            .map(TrackedOrder::to_open_order)
+            .collect()
+    }
+
+    /// 追跡中のすべてのオープン注文（詳細付き）のイテレータを返す。
+    pub fn tracked_open_orders(&self) -> impl Iterator<Item = &TrackedOrder> {
+        self.open_orders.values()
+    }
+
+    /// 指定ペアの追跡中オープン注文（詳細付き）を返す。
+    pub fn tracked_open_orders_for_pair(&self, pair: &str) -> Vec<&TrackedOrder> {
+        self.open_orders
+            .values()
+            .filter(|o| o.order.pair == pair)
+            .collect()
+    }
+
+    /// 指定 `order_id` のオープン注文を返す。
+    pub fn open_order(&self, order_id: OrderId) -> Option<&TrackedOrder> {
+        self.open_orders.get(&order_id)
+    }
+
+    /// 直近の終端注文（全約定・取消済み）を古い順に返す。
+    pub fn recent_closed_orders(&self) -> &VecDeque<UserOrderUpdate> {
+        &self.recent_closed_orders
+    }
+
+    /// 指定 `order_id` の直近終端注文を返す。
+    pub fn closed_order(&self, order_id: OrderId) -> Option<&UserOrderUpdate> {
+        self.recent_closed_orders
+            .iter()
+            .rev()
+            .find(|o| o.order_id == order_id)
+    }
+
+    /// 指定通貨の残高を返す。
+    pub fn balance(&self, asset: &str) -> Option<&BalanceSnapshot> {
+        self.balances.get(asset)
+    }
+
+    /// 保持している全通貨の残高を返す。
+    pub fn balances(&self) -> Vec<BalanceSnapshot> {
+        self.balances.values().cloned().collect()
+    }
+
+    /// 直近の約定履歴を古い順に返す。
+    pub fn recent_trades(&self) -> &VecDeque<UserTrade> {
+        &self.recent_trades
+    }
+
+    /// 指定ペアの直近約定履歴を古い順に返す。
+    pub fn recent_trades_for_pair(&self, pair: &str) -> Vec<&UserTrade> {
+        self.recent_trades
+            .iter()
+            .filter(|t| t.pair == pair)
+            .collect()
+    }
+
+    /// 現在の同期状態を返す。
+    pub fn sync_state(&self) -> AccountSyncState {
+        self.sync_state
+    }
+
+    /// スナップショット同期済みで欠落なく追従中かを返す。
+    pub fn is_synced(&self) -> bool {
+        matches!(self.sync_state, AccountSyncState::Synced)
+    }
+
+    /// 指定ペアが同期済みで、かつキャッシュ全体が欠落なく追従中かを返す。
+    pub fn is_pair_synced(&self, pair: &str) -> bool {
+        self.is_synced() && self.synced_pairs.contains(pair)
+    }
+
+    /// 初期同期が未完了、または欠落により再同期が必要かを返す。
+    pub fn needs_resync(&self) -> bool {
+        !self.is_synced()
+    }
+
+    /// 要再同期状態であればその理由を返す。
+    pub fn resync_reason(&self) -> Option<UserStreamResyncReason> {
+        match self.sync_state {
+            AccountSyncState::NeedsResync { reason } => Some(reason),
+            AccountSyncState::Unsynced | AccountSyncState::Synced => None,
+        }
+    }
+
+    /// 同期済みペア一覧を返す。
+    pub fn synced_pairs(&self) -> &BTreeSet<String> {
+        &self.synced_pairs
+    }
+
+    /// ストリームが接続中かどうかを返す。
+    pub fn stream_connected(&self) -> bool {
+        self.stream_connected
+    }
+
+    /// 最後にスナップショット同期した時刻（ミリ秒）。
+    pub fn last_synced_at_ms(&self) -> Option<i64> {
+        self.last_synced_at_ms
+    }
+
+    /// 最後にユーザーイベントを適用した時刻（ミリ秒）。
+    pub fn last_event_at_ms(&self) -> Option<i64> {
+        self.last_event_at_ms
+    }
+
+    /// 状態更新ごとに単調増加する世代カウンタ。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 現在のキャッシュ内容から指定ペアの [`AccountSnapshot`] を組み立てて返す。
+    pub fn to_account_snapshot(&self, pair: &str) -> AccountSnapshot {
+        AccountSnapshot {
+            open_orders: self.open_orders_for_pair(pair),
+            balances: self.balances(),
+            query: None,
+        }
+    }
+
+    /// 再同期が必要であることを手動で記録する。
+    pub fn mark_needs_resync(&mut self, reason: UserStreamResyncReason) {
+        self.sync_state = AccountSyncState::NeedsResync { reason };
+        self.synced_pairs.clear();
+        for in_flight in self.active_syncs.values_mut() {
+            in_flight.resync_reason = Some(reason);
+        }
+        self.bump_revision();
+    }
+
+    /// [`UserEvent`] をキャッシュへ反映する。
+    pub fn apply_user_event(&mut self, event: &UserEvent, received_at_ms: Option<i64>) {
+        self.apply_user_event_inner(event, received_at_ms, true);
+    }
+
+    /// 指定ペアの [`AccountSnapshot`] をキャッシュへ反映する。
+    ///
+    /// 指定ペアのオープン注文はスナップショットの内容で置換し、他ペアのオープン注文は維持する。
+    /// 残高はスナップショットの全通貨で置換する。
+    pub fn apply_snapshot(
+        &mut self,
+        pair: &str,
+        snapshot: &AccountSnapshot,
+        synced_at_ms: Option<i64>,
+    ) {
+        self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
+        self.sync_state = AccountSyncState::Synced;
+        self.synced_pairs.insert(pair.to_owned());
+        self.bump_revision();
+    }
+
+    /// 非同期スナップショット同期の開始を記録し、in-flight イベントのバッファリングを開始する。
+    ///
+    /// 同期完了時は [`Self::finish_sync`]、失敗・キャンセル時は [`Self::cancel_sync`] を呼ぶこと。
+    pub fn begin_sync(&mut self) -> SyncToken {
+        let token = SyncToken(self.next_sync_token);
+        self.next_sync_token = self.next_sync_token.wrapping_add(1).max(1);
+        self.active_syncs.insert(token.0, InFlightSync::new());
+        token
+    }
+
+    /// [`Self::begin_sync`] で開始したスナップショット同期を完了し、
+    /// スナップショット適用後に同期中の in-flight イベントをリプレイする。
+    pub fn finish_sync(
+        &mut self,
+        token: SyncToken,
+        pair: &str,
+        snapshot: &AccountSnapshot,
+        synced_at_ms: Option<i64>,
+    ) {
+        let Some(in_flight) = self.active_syncs.remove(&token.0) else {
+            self.apply_snapshot(pair, snapshot, synced_at_ms);
+            return;
+        };
+
+        self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
+
+        for (event, ts) in &in_flight.events {
+            self.apply_user_event_inner(event, *ts, false);
+        }
+
+        if let Some(reason) = in_flight.resync_reason {
+            self.sync_state = AccountSyncState::NeedsResync { reason };
+            self.synced_pairs.remove(pair);
+        } else if in_flight.overflowed {
+            self.sync_state = AccountSyncState::Unsynced;
+            self.synced_pairs.remove(pair);
+        } else {
+            self.sync_state = AccountSyncState::Synced;
+            self.synced_pairs.insert(pair.to_owned());
+        }
+        self.bump_revision();
+    }
+
+    /// [`Self::begin_sync`] で開始したスナップショット同期を中止し、バッファを解放する。
+    pub fn cancel_sync(&mut self, token: SyncToken) {
+        self.active_syncs.remove(&token.0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_sync_count(&self) -> usize {
+        self.active_syncs.len()
+    }
+
+    fn apply_snapshot_inner(
+        &mut self,
+        pair: &str,
+        snapshot: &AccountSnapshot,
+        synced_at_ms: Option<i64>,
+    ) {
+        let previous_pair_details: BTreeMap<OrderId, TrackedOrder> = self
+            .open_orders
+            .iter()
+            .filter(|(_, tracked)| tracked.order.pair == pair)
+            .map(|(id, tracked)| (*id, tracked.clone()))
+            .collect();
+
+        self.open_orders
+            .retain(|_, tracked| tracked.order.pair != pair);
+
+        for order in &snapshot.open_orders {
+            let detail = previous_pair_details
+                .get(&order.order_id)
+                .filter(|prev| prev.order == *order)
+                .and_then(|prev| prev.detail.clone());
+            self.open_orders.insert(
+                order.order_id,
+                TrackedOrder {
+                    order: order.clone(),
+                    detail,
+                },
+            );
+        }
+
+        self.balances.clear();
+        for balance in &snapshot.balances {
+            self.balances.insert(balance.asset.clone(), balance.clone());
+        }
+
+        if let Some(ts) = synced_at_ms {
+            self.last_synced_at_ms = Some(ts);
+        }
+    }
+
+    fn apply_user_event_inner(
+        &mut self,
+        event: &UserEvent,
+        received_at_ms: Option<i64>,
+        record_in_flight: bool,
+    ) {
+        if record_in_flight && !self.active_syncs.is_empty() {
+            let max_in_flight = self.config.max_in_flight_events;
+            for in_flight in self.active_syncs.values_mut() {
+                if let UserEvent::StreamStatus(status) = event
+                    && status.requires_resync()
+                {
+                    in_flight.resync_reason = status_reason(status);
+                }
+                if in_flight.events.len() < max_in_flight {
+                    in_flight.events.push((event.clone(), received_at_ms));
+                } else {
+                    in_flight.overflowed = true;
+                }
+            }
+        }
+
+        match event {
+            UserEvent::OrderNew(updates) | UserEvent::OrderUpdated(updates) => {
+                for update in updates {
+                    self.apply_order_update(update);
+                }
+            }
+            UserEvent::OrderInvalidated(order_ids) => {
+                for order_id in order_ids {
+                    self.open_orders.remove(order_id);
+                }
+            }
+            UserEvent::Trade(trades) => {
+                for trade in trades {
+                    self.record_trade(trade);
+                }
+            }
+            UserEvent::BalanceUpdated(balances) => {
+                for balance in balances {
+                    self.balances.insert(balance.asset.clone(), balance.clone());
+                }
+            }
+            UserEvent::StreamStatus(status) => {
+                self.apply_stream_status(status);
+            }
+        }
+
+        if let Some(ts) = received_at_ms {
+            self.last_event_at_ms = Some(ts);
+        }
+        self.bump_revision();
+    }
+
+    fn apply_order_update(&mut self, update: &UserOrderUpdate) {
+        if let Some(open) = update.to_open_order() {
+            // 既に終端状態として観測済みの注文をオープンへ巻き戻さない。
+            if self.closed_order(update.order_id).is_some() {
+                return;
+            }
+            // 既存の最新詳細より約定済み数量が少ない古い更新は巻き戻さない。
+            if let Some(existing) = self.open_orders.get(&update.order_id)
+                && let Some(existing_detail) = &existing.detail
+                && update.executed_amount < existing_detail.executed_amount
+            {
+                return;
+            }
+            self.open_orders.insert(
+                update.order_id,
+                TrackedOrder {
+                    order: open,
+                    detail: Some(update.clone()),
+                },
+            );
+        } else {
+            self.open_orders.remove(&update.order_id);
+            self.record_closed_order(update);
+        }
+    }
+
+    fn record_closed_order(&mut self, update: &UserOrderUpdate) {
+        let max_len = self.config.max_recent_closed_orders;
+        if max_len == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .recent_closed_orders
+            .iter()
+            .position(|o| o.order_id == update.order_id)
+        {
+            self.recent_closed_orders.remove(pos);
+        }
+        if self.recent_closed_orders.len() >= max_len {
+            self.recent_closed_orders.pop_front();
+        }
+        self.recent_closed_orders.push_back(update.clone());
+    }
+
+    fn record_trade(&mut self, trade: &UserTrade) {
+        let max_len = self.config.max_recent_trades;
+        if max_len == 0 {
+            return;
+        }
+        if !self.recent_trade_ids.insert(trade.trade_id) {
+            return;
+        }
+        if self.recent_trades.len() >= max_len
+            && let Some(evicted) = self.recent_trades.pop_front()
+        {
+            self.recent_trade_ids.remove(&evicted.trade_id);
+        }
+        self.recent_trades.push_back(trade.clone());
+    }
+
+    fn apply_stream_status(&mut self, status: &UserStreamStatus) {
+        match status {
+            UserStreamStatus::Connected => {
+                self.stream_connected = true;
+            }
+            UserStreamStatus::Reconnected { reason } => {
+                self.stream_connected = true;
+                self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
+                self.synced_pairs.clear();
+            }
+            UserStreamStatus::EventDropped { reason } => {
+                self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
+                self.synced_pairs.clear();
+            }
+            UserStreamStatus::Disconnected { reason } => {
+                self.stream_connected = false;
+                self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
+                self.synced_pairs.clear();
+            }
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+fn status_reason(status: &UserStreamStatus) -> Option<UserStreamResyncReason> {
+    match status {
+        UserStreamStatus::Connected => None,
+        UserStreamStatus::Reconnected { reason }
+        | UserStreamStatus::EventDropped { reason }
+        | UserStreamStatus::Disconnected { reason } => Some(*reason),
+    }
+}
+
+/// スレッド間で共有可能な [`AccountState`] のハンドル。
+///
+/// `Clone` しても同じキャッシュ実体を参照する。
+#[derive(Debug, Clone)]
+pub struct AccountStateHandle {
+    inner: Arc<RwLock<AccountState>>,
+}
+
+impl Default for AccountStateHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct SyncGuard {
+    handle: AccountStateHandle,
+    token: Option<SyncToken>,
+}
+
+impl SyncGuard {
+    fn start(handle: AccountStateHandle) -> Self {
+        let token = handle.write(|s| s.begin_sync());
+        Self {
+            handle,
+            token: Some(token),
+        }
+    }
+
+    fn finish(mut self, pair: &str, snapshot: &AccountSnapshot, synced_at_ms: Option<i64>) {
+        if let Some(token) = self.token.take() {
+            self.handle
+                .write(|s| s.finish_sync(token, pair, snapshot, synced_at_ms));
+        }
+    }
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.handle.write(|s| s.cancel_sync(token));
+        }
+    }
+}
+
+impl AccountStateHandle {
+    pub fn new() -> Self {
+        Self::with_config(AccountStateConfig::default())
+    }
+
+    pub fn with_config(config: AccountStateConfig) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(AccountState::with_config(config))),
+        }
+    }
+
+    /// 読み取りロックを取得して任意の参照処理を実行する。
+    pub fn read<R>(&self, f: impl FnOnce(&AccountState) -> R) -> R {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    fn write<R>(&self, f: impl FnOnce(&mut AccountState) -> R) -> R {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    /// 現在の [`AccountState`] のクローンを返す。
+    pub fn snapshot(&self) -> AccountState {
+        self.read(Clone::clone)
+    }
+
+    pub fn open_orders(&self, pair: &str) -> Vec<OpenOrder> {
+        self.read(|s| s.open_orders_for_pair(pair))
+    }
+
+    pub fn all_open_orders(&self) -> Vec<OpenOrder> {
+        self.read(AccountState::open_orders)
+    }
+
+    pub fn tracked_open_orders(&self, pair: &str) -> Vec<TrackedOrder> {
+        self.read(|s| {
+            s.tracked_open_orders_for_pair(pair)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    pub fn open_order(&self, order_id: OrderId) -> Option<TrackedOrder> {
+        self.read(|s| s.open_order(order_id).cloned())
+    }
+
+    pub fn closed_order(&self, order_id: OrderId) -> Option<UserOrderUpdate> {
+        self.read(|s| s.closed_order(order_id).cloned())
+    }
+
+    pub fn balance(&self, asset: &str) -> Option<BalanceSnapshot> {
+        self.read(|s| s.balance(asset).cloned())
+    }
+
+    pub fn balances(&self) -> Vec<BalanceSnapshot> {
+        self.read(AccountState::balances)
+    }
+
+    pub fn recent_trades(&self) -> Vec<UserTrade> {
+        self.read(|s| s.recent_trades().iter().cloned().collect())
+    }
+
+    pub fn recent_trades_for_pair(&self, pair: &str) -> Vec<UserTrade> {
+        self.read(|s| {
+            s.recent_trades_for_pair(pair)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    pub fn sync_state(&self) -> AccountSyncState {
+        self.read(AccountState::sync_state)
+    }
+
+    pub fn is_synced(&self) -> bool {
+        self.read(AccountState::is_synced)
+    }
+
+    pub fn is_pair_synced(&self, pair: &str) -> bool {
+        self.read(|s| s.is_pair_synced(pair))
+    }
+
+    pub fn needs_resync(&self) -> bool {
+        self.read(AccountState::needs_resync)
+    }
+
+    pub fn stream_connected(&self) -> bool {
+        self.read(AccountState::stream_connected)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.read(AccountState::revision)
+    }
+
+    pub fn to_account_snapshot(&self, pair: &str) -> AccountSnapshot {
+        self.read(|s| s.to_account_snapshot(pair))
+    }
+
+    /// [`UserEvent`] をキャッシュへ適用する。
+    pub fn apply_user_event(&self, event: &UserEvent, received_at_ms: Option<i64>) {
+        self.write(|s| s.apply_user_event(event, received_at_ms));
+    }
+
+    /// 取得済みの [`AccountSnapshot`] をキャッシュへ直接適用する。
+    pub fn apply_snapshot(
+        &self,
+        pair: &str,
+        snapshot: &AccountSnapshot,
+        synced_at_ms: Option<i64>,
+    ) {
+        self.write(|s| s.apply_snapshot(pair, snapshot, synced_at_ms));
+    }
+
+    /// 再同期が必要であることを手動でマークする。
+    pub fn mark_needs_resync(&self, reason: UserStreamResyncReason) {
+        self.write(|s| s.mark_needs_resync(reason));
+    }
+
+    /// [`TradingVenue::account_snapshot`] を呼び出して指定ペアを同期する。
+    ///
+    /// 同期リクエスト中（in-flight）に届いた [`UserEvent`] はスナップショット適用後に自動でリプレイされる。
+    pub async fn sync<V: TradingVenue>(
+        &self,
+        venue: &V,
+        pair: &str,
+    ) -> Result<AccountSnapshot, TradingVenueError> {
+        let guard = SyncGuard::start(self.clone());
+        let snapshot = venue.account_snapshot(pair).await?;
+        let synced_at_ms = venue
+            .current_time_ms()
+            .unwrap_or_else(|| crate::execution_recording::timestamp_ms() as i64);
+        guard.finish(pair, &snapshot, Some(synced_at_ms));
+        Ok(snapshot)
+    }
+
+    /// 複数ペアを順番に同期する。
+    pub async fn sync_pairs<V: TradingVenue>(
+        &self,
+        venue: &V,
+        pairs: &[String],
+    ) -> Result<(), TradingVenueError> {
+        for pair in pairs {
+            self.sync(venue, pair).await?;
+        }
+        Ok(())
+    }
+
+    /// 指定ペアが未同期または要再同期の場合のみ [`Self::sync`] を実行する。
+    ///
+    /// 同期を実行した場合は `Ok(true)`、既に同期済みでスキップした場合は `Ok(false)` を返す。
+    pub async fn ensure_synced<V: TradingVenue>(
+        &self,
+        venue: &V,
+        pair: &str,
+    ) -> Result<bool, TradingVenueError> {
+        if self.is_pair_synced(pair) {
+            return Ok(false);
+        }
+        self.sync(venue, pair).await?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        book_units::literal,
+        trading_venue::{PlacedOrder, PlacementRequest, TradingVenueFuture},
+        user_event::TradeLiquidity,
+    };
+
+    fn sample_order_update(
+        id: u64,
+        pair: &str,
+        status: OrderStatus,
+        remaining: Option<&str>,
+        executed: &str,
+    ) -> UserOrderUpdate {
+        UserOrderUpdate {
+            order_id: OrderId(id),
+            pair: pair.to_owned(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            status,
+            start_amount: Some(literal("0.2")),
+            remaining_amount: remaining.map(literal),
+            executed_amount: literal(executed),
+            price: Some(literal("5000000")),
+            average_price: if executed == "0" {
+                literal("0")
+            } else {
+                literal("5000000")
+            },
+            trigger_price: None,
+            post_only: Some(true),
+            user_cancelable: status.is_open(),
+            ordered_at: 1_710_000_000_000,
+            executed_at: (executed != "0").then_some(1_710_000_001_000),
+            canceled_at: matches!(
+                status,
+                OrderStatus::CanceledUnfilled | OrderStatus::CanceledPartiallyFilled
+            )
+            .then_some(1_710_000_002_000),
+            expire_at: None,
+            triggered_at: None,
+        }
+    }
+
+    fn sample_balance(asset: &str, free: &str, locked: &str, onhand: &str) -> BalanceSnapshot {
+        BalanceSnapshot {
+            asset: asset.to_owned(),
+            free_amount: literal(free),
+            locked_amount: literal(locked),
+            onhand_amount: literal(onhand),
+        }
+    }
+
+    fn sample_trade(trade_id: u64, order_id: u64, pair: &str) -> UserTrade {
+        UserTrade {
+            trade_id,
+            order_id: OrderId(order_id),
+            pair: pair.to_owned(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            amount: literal("0.1"),
+            price: literal("5000000"),
+            liquidity: TradeLiquidity::Maker,
+            fee_amount_base: literal("0"),
+            fee_amount_quote: literal("-100"),
+            executed_at: 1_710_000_001_000,
+        }
+    }
+
+    #[test]
+    fn tracks_order_lifecycle_invalidation_balances_and_trades() {
+        let mut state = AccountState::with_config(AccountStateConfig {
+            max_recent_trades: 2,
+            max_recent_closed_orders: 2,
+            max_in_flight_events: 16,
+        });
+
+        // OrderNew -> open
+        state.apply_user_event(
+            &UserEvent::OrderNew(vec![
+                sample_order_update(1, "btc_jpy", OrderStatus::Unfilled, Some("0.2"), "0"),
+                sample_order_update(2, "btc_jpy", OrderStatus::Unfilled, Some("0.2"), "0"),
+            ]),
+            Some(100),
+        );
+        assert_eq!(state.open_orders_for_pair("btc_jpy").len(), 2);
+        assert_eq!(
+            state.open_order(OrderId(1)).unwrap().status(),
+            Some(OrderStatus::Unfilled)
+        );
+
+        // Partial fill -> stays open with updated remaining & executed
+        state.apply_user_event(
+            &UserEvent::OrderUpdated(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::PartiallyFilled,
+                Some("0.1"),
+                "0.1",
+            )]),
+            Some(200),
+        );
+        let tracked = state.open_order(OrderId(1)).unwrap();
+        assert_eq!(tracked.remaining_amount(), literal("0.1"));
+        assert_eq!(tracked.executed_amount(), Some(literal("0.1")));
+        assert_eq!(tracked.status(), Some(OrderStatus::PartiallyFilled));
+
+        // Stale update with smaller executed_amount is ignored
+        state.apply_user_event(
+            &UserEvent::OrderUpdated(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(210),
+        );
+        assert_eq!(
+            state.open_order(OrderId(1)).unwrap().remaining_amount(),
+            literal("0.1")
+        );
+
+        // Full fill -> removed from open_orders, stored in recent_closed_orders
+        state.apply_user_event(
+            &UserEvent::OrderUpdated(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::FullyFilled,
+                Some("0"),
+                "0.2",
+            )]),
+            Some(300),
+        );
+        assert!(state.open_order(OrderId(1)).is_none());
+        assert_eq!(
+            state.closed_order(OrderId(1)).unwrap().status,
+            OrderStatus::FullyFilled
+        );
+
+        // Terminal order cannot be reopened by a stale event
+        state.apply_user_event(
+            &UserEvent::OrderNew(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(310),
+        );
+        assert!(state.open_order(OrderId(1)).is_none());
+
+        // OrderInvalidated removes open order
+        state.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(2)]), Some(400));
+        assert!(state.open_orders().is_empty());
+
+        // BalanceUpdated upserts balances
+        state.apply_user_event(
+            &UserEvent::BalanceUpdated(vec![
+                sample_balance("jpy", "500000", "0", "500000"),
+                sample_balance("btc", "0.2", "0", "0.2"),
+            ]),
+            Some(500),
+        );
+        assert_eq!(
+            state.balance("jpy").unwrap().free_amount,
+            literal("500000")
+        );
+        assert_eq!(state.balance("btc").unwrap().onhand_amount, literal("0.2"));
+
+        // Trades deduplicate by trade_id and enforce max_recent_trades
+        state.apply_user_event(
+            &UserEvent::Trade(vec![
+                sample_trade(10, 1, "btc_jpy"),
+                sample_trade(10, 1, "btc_jpy"),
+                sample_trade(11, 1, "btc_jpy"),
+                sample_trade(12, 1, "eth_jpy"),
+            ]),
+            Some(600),
+        );
+        let trade_ids: Vec<u64> = state.recent_trades().iter().map(|t| t.trade_id).collect();
+        assert_eq!(trade_ids, vec![11, 12]);
+        assert_eq!(state.recent_trades_for_pair("btc_jpy").len(), 1);
+    }
+
+    #[test]
+    fn tracks_stream_status_and_multi_pair_snapshots() {
+        let mut state = AccountState::new();
+        assert!(state.needs_resync());
+        assert!(!state.stream_connected());
+
+        state.apply_user_event(&UserEvent::StreamStatus(UserStreamStatus::Connected), Some(10));
+        assert!(state.stream_connected());
+        assert_eq!(state.sync_state(), AccountSyncState::Unsynced);
+
+        let btc_snap = AccountSnapshot {
+            open_orders: vec![
+                sample_order_update(1, "btc_jpy", OrderStatus::Unfilled, Some("0.1"), "0")
+                    .to_open_order()
+                    .unwrap(),
+            ],
+            balances: vec![sample_balance("jpy", "100000", "50000", "150000")],
+            query: None,
+        };
+        state.apply_snapshot("btc_jpy", &btc_snap, Some(20));
+        assert!(state.is_synced());
+        assert!(state.is_pair_synced("btc_jpy"));
+        assert!(!state.is_pair_synced("eth_jpy"));
+
+        // Syncing eth_jpy keeps btc_jpy open orders intact
+        let eth_snap = AccountSnapshot {
+            open_orders: vec![
+                sample_order_update(2, "eth_jpy", OrderStatus::Unfilled, Some("1"), "0")
+                    .to_open_order()
+                    .unwrap(),
+            ],
+            balances: vec![sample_balance("jpy", "90000", "60000", "150000")],
+            query: None,
+        };
+        state.apply_snapshot("eth_jpy", &eth_snap, Some(30));
+        assert!(state.is_pair_synced("btc_jpy"));
+        assert!(state.is_pair_synced("eth_jpy"));
+        assert_eq!(state.open_orders().len(), 2);
+        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("90000"));
+
+        // Reconnected marks NeedsResync and clears synced_pairs
+        state.apply_user_event(
+            &UserEvent::StreamStatus(UserStreamStatus::Reconnected {
+                reason: UserStreamResyncReason::TransportError,
+            }),
+            Some(40),
+        );
+        assert!(state.stream_connected());
+        assert_eq!(
+            state.sync_state(),
+            AccountSyncState::NeedsResync {
+                reason: UserStreamResyncReason::TransportError
+            }
+        );
+        assert!(!state.is_pair_synced("btc_jpy"));
+
+        state.apply_user_event(
+            &UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                reason: UserStreamResyncReason::StreamClosed,
+            }),
+            Some(50),
+        );
+        assert!(!state.stream_connected());
+        assert_eq!(
+            state.resync_reason(),
+            Some(UserStreamResyncReason::StreamClosed)
+        );
+    }
+
+    #[test]
+    fn replays_in_flight_events_on_finish_sync_and_preserves_resync_interruptions() {
+        let mut state = AccountState::new();
+        let token = state.begin_sync();
+
+        // Events arrive while snapshot HTTP call is in-flight
+        state.apply_user_event(
+            &UserEvent::OrderNew(vec![sample_order_update(
+                99,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(110),
+        );
+        state.apply_user_event(
+            &UserEvent::BalanceUpdated(vec![sample_balance("jpy", "400000", "100000", "500000")]),
+            Some(120),
+        );
+
+        // Snapshot taken before order 99 was placed
+        let older_snapshot = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("jpy", "500000", "0", "500000")],
+            query: None,
+        };
+        state.finish_sync(token, "btc_jpy", &older_snapshot, Some(130));
+
+        assert!(state.is_pair_synced("btc_jpy"));
+        assert!(state.open_order(OrderId(99)).is_some());
+        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("400000"));
+        assert_eq!(state.active_sync_count(), 0);
+
+        // If EventDropped happens during sync, finish_sync keeps NeedsResync
+        let token2 = state.begin_sync();
+        state.apply_user_event(
+            &UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                reason: UserStreamResyncReason::DecodeFailed,
+            }),
+            Some(200),
+        );
+        state.finish_sync(token2, "btc_jpy", &older_snapshot, Some(210));
+        assert_eq!(
+            state.sync_state(),
+            AccountSyncState::NeedsResync {
+                reason: UserStreamResyncReason::DecodeFailed
+            }
+        );
+        assert!(!state.is_pair_synced("btc_jpy"));
+    }
+
+    #[tokio::test]
+    async fn handle_sync_cancels_in_flight_guard_when_dropped() {
+        #[derive(Clone)]
+        struct PendingVenue;
+
+        impl TradingVenue for PendingVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                Box::pin(std::future::pending())
+            }
+
+            fn place_order(&self, _request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        let handle = AccountStateHandle::new();
+        let venue = PendingVenue;
+        {
+            let mut fut = Box::pin(handle.sync(&venue, "btc_jpy"));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(handle.read(AccountState::active_sync_count), 1);
+        }
+        // Dropping the pending future cancels the sync token
+        assert_eq!(handle.read(AccountState::active_sync_count), 0);
+    }
+}
