@@ -1,6 +1,6 @@
 [package]
 name = "bitbankutil_rs"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Rust utilities for bitbank REST and WebSocket APIs, with trading bot and paper trading support."
@@ -21,15 +21,15 @@ live-private-order-api = ["live-private-api"]
 [dependencies]
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
-crypto-botters = { package = "crypto-botters-bitbank", version = "0.8.1", features = [
+crypto-botters = { package = "crypto-botters-bitbank", version = "0.9.0", features = [
   "bitbank",
 ] }
-reqwest = { version = "0.11.27", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["query"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
 tracing = "0.1"
 serde_ignored = "0.1.14"
 serde_path_to_error = "0.1.20"
-zstd = "0.13.3"
+zstd = "0.14.5"
 
 [[bench]]
 name = "queue_history"
