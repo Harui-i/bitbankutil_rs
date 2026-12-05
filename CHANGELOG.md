@@ -1,5 +1,16 @@
 # 変更履歴
 
+## 0.11.0
+
+### 互換性に影響する変更
+
+- 公開 REST API が返す `BitbankHandleError` などの型は `crypto-botters-bitbank 0.9` の型になりました。利用側でこれらの型を明示的に参照する場合は、直接依存の `crypto-botters-bitbank` も `0.9` 系に揃えてください。
+
+### 変更
+
+- HTTP クライアントを `reqwest 0.13.5`、圧縮ライブラリを `zstd 0.14.5` に更新しました。
+- 間接依存を更新し、`Cargo.lock` の `pin-project-lite` を yank 済みの `0.2.17` から修正版の `0.2.19` に更新しました。
+
 ## 0.10.0
 
 ### 互換性に影響する変更
