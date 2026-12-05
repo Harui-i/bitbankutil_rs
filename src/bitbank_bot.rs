@@ -32,6 +32,7 @@ pub enum BotEvent<C = Infallible> {
 /// クローンしても別口座は作らず、同じ口座と注文を操作する。
 pub struct BotContext<C = Infallible, V = NoTradingVenue> {
     venue: V,
+    account_state: crate::account_state::AccountStateHandle,
     received_at_ms: i64,
     time: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
     pending: std::sync::Arc<std::sync::Mutex<Pending<C>>>,
@@ -42,6 +43,7 @@ impl<C, V: Clone> Clone for BotContext<C, V> {
     fn clone(&self) -> Self {
         Self {
             venue: self.venue.clone(),
+            account_state: self.account_state.clone(),
             received_at_ms: self.received_at_ms,
             time: self.time.clone(),
             pending: self.pending.clone(),
@@ -63,6 +65,11 @@ impl<C: Send + 'static, V: TradingVenue> BotContext<C, V> {
 
     pub fn venue(&self) -> &V {
         &self.venue
+    }
+
+    /// Private Stream（`BotEvent::User`）を追従して更新されるローカル口座・注文状態キャッシュ。
+    pub fn account_state(&self) -> &crate::account_state::AccountStateHandle {
+        &self.account_state
     }
 
     /// ローカル仮想時刻にカスタムイベントを予約する。live経路・過去・閉じたcontextは拒否する。
@@ -137,15 +144,25 @@ pub trait BotStrategy<V: TradingVenue = NoTradingVenue>: Send + 'static {
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 }
 
+#[derive(Clone)]
+struct LiveUserEventObserver {
+    account_state: crate::account_state::AccountStateHandle,
+    auto_sync_enabled: bool,
+    auto_sync_trigger: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
 /// 送信開始時のローカル時刻を保持する入力窓口。
 /// 遅延Paperでは外部入力もこの時刻まで戦略へ公開しない。
 pub struct BotEventSender<C> {
     tx: mpsc::Sender<(i64, BotEvent<C>, tracing::Span)>,
+    user_observer: Option<LiveUserEventObserver>,
 }
 impl<C> Clone for BotEventSender<C> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
+            user_observer: self.user_observer.clone(),
         }
     }
 }
@@ -163,6 +180,28 @@ impl<C> BotEventSender<C> {
         received_at_ms: i64,
         event: BotEvent<C>,
     ) -> Result<(), mpsc::error::SendError<BotEvent<C>>> {
+        if !self.tx.is_closed()
+            && let (Some(observer), BotEvent::User(user_event)) = (&self.user_observer, &event)
+        {
+            observer
+                .account_state
+                .apply_user_event(user_event, Some(received_at_ms));
+            if observer.auto_sync_enabled
+                && matches!(
+                    user_event,
+                    UserEvent::StreamStatus(
+                        crate::user_event::UserStreamStatus::Connected
+                            | crate::user_event::UserStreamStatus::Reconnected { .. }
+                            | crate::user_event::UserStreamStatus::EventDropped { .. }
+                    )
+                )
+            {
+                observer
+                    .auto_sync_trigger
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                observer.wake.notify_one();
+            }
+        }
         self.tx
             .send((received_at_ms, event, tracing::Span::current()))
             .await
@@ -173,6 +212,7 @@ impl<C> BotEventSender<C> {
 /// ボットアクターを生かし続け、基本的なライフサイクル制御を提供するハンドル。
 pub struct BotHandle<E> {
     event_tx: BotEventSender<E>,
+    account_state: crate::account_state::AccountStateHandle,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<Result<(), String>>>,
     span: tracing::Span,
@@ -181,6 +221,11 @@ pub struct BotHandle<E> {
 impl<E: Send + 'static> BotHandle<E> {
     pub fn event_sender(&self) -> BotEventSender<E> {
         self.event_tx.clone()
+    }
+
+    /// アクターが更新しているローカル口座・注文状態キャッシュを返す。
+    pub fn account_state(&self) -> &crate::account_state::AccountStateHandle {
+        &self.account_state
     }
 
     pub async fn shutdown(mut self) -> Result<(), String> {
@@ -213,21 +258,39 @@ impl<E> Drop for BotHandle<E> {
     }
 }
 
-fn spawn_bot_actor<S, V>(strategy: S, venue: V, buffer: usize) -> BotHandle<S::CustomEvent>
+fn spawn_bot_actor<S, V>(
+    strategy: S,
+    venue: V,
+    buffer: usize,
+    account_state_config: crate::account_state::AccountStateConfig,
+    auto_sync_pairs: Vec<String>,
+) -> BotHandle<S::CustomEvent>
 where
     V: TradingVenue,
     S: BotStrategy<V>,
 {
     let (tx, mut event_rx) = mpsc::channel(buffer);
-    let event_tx = BotEventSender { tx };
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let run_id = crate::telemetry::next_id();
     let run_span = tracing::info_span!("bot", run_id);
     let handle_span = run_span.clone();
+    let auto_sync_enabled = !auto_sync_pairs.is_empty();
+    let mut runner = BotRunner::new(strategy, venue)
+        .with_account_state_config(account_state_config)
+        .with_auto_account_sync(auto_sync_pairs);
+    let account_state = runner.account_state().clone();
+    let event_tx = BotEventSender {
+        tx,
+        user_observer: Some(LiveUserEventObserver {
+            account_state: account_state.clone(),
+            auto_sync_enabled,
+            auto_sync_trigger: runner.auto_sync_trigger.clone(),
+            wake: runner.wake.clone(),
+        }),
+    };
     let join_handle = tokio::spawn(async move {
         let _lifetime = crate::telemetry::TaskLifetime("bot");
         tracing::info!(event = "bot_started", library_version = env!("CARGO_PKG_VERSION"));
-        let mut runner = BotRunner::new(strategy, venue);
         let mut stopping = false;
         let wake = runner.wake.clone();
         loop {
@@ -264,7 +327,7 @@ where
                     let _source = delivery_span.enter();
                     tracing::debug!(event = "bot_input_received", received_at_ms = received,
                         processed_at_ms = crate::execution_recording::timestamp_ms());
-                    if let Err(err) = runner.ingest(None, event, true, None, false) {
+                    if let Err(err) = runner.ingest_inner(None, event, true, None, false, false) {
                         runner.venue().mark_market_incomplete("bot input failed");
                         runner.record_settlement();
                         tracing::error!(event = "bot_failed", stage = "input", reason_code = err.reason_code(), action = "stop_bot");
@@ -281,6 +344,7 @@ where
 
     BotHandle {
         event_tx,
+        account_state,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
         span: handle_span,
@@ -938,6 +1002,8 @@ where
     stale_after: std::time::Duration,
     run_metadata: crate::telemetry::RunMetadata,
     user_events: bool,
+    account_state_config: crate::account_state::AccountStateConfig,
+    auto_account_sync: bool,
     venue: V,
 }
 
@@ -957,6 +1023,8 @@ where
             stale_after: std::time::Duration::from_secs(30),
             run_metadata: Default::default(),
             user_events: false,
+            account_state_config: Default::default(),
+            auto_account_sync: false,
             venue,
         }
     }
@@ -968,6 +1036,22 @@ where
     /// 注文受付・約定・取消・残高変化を `PaperLatencyConfig::notification_ms` に従って模擬配信する。
     pub fn with_user_events(mut self) -> Self {
         self.user_events = true;
+        self
+    }
+
+    /// ローカル口座・注文状態キャッシュ（[`crate::account_state::AccountState`]）の保持上限を設定する。
+    pub fn with_account_state_config(
+        mut self,
+        config: crate::account_state::AccountStateConfig,
+    ) -> Self {
+        self.account_state_config = config;
+        self
+    }
+
+    /// 起動時および Private Stream の接続・再接続・イベント欠落時に、
+    /// 購読ペアの `account_snapshot` を自動取得して [`crate::account_state::AccountState`] を同期する。
+    pub fn with_auto_account_sync(mut self) -> Self {
+        self.auto_account_sync = true;
         self
     }
 
@@ -1059,6 +1143,11 @@ where
         }
         let (raw_tx, raw_rx) = mpsc::channel(self.buffer_size);
         let input_failed = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let auto_sync_pairs = if self.auto_account_sync {
+            self.pairs.clone()
+        } else {
+            Vec::new()
+        };
         let actor = if simulation {
             spawn_simulation_actor(
                 self.strategy,
@@ -1066,9 +1155,17 @@ where
                 self.buffer_size,
                 raw_rx,
                 input_failed.clone(),
+                self.account_state_config,
+                auto_sync_pairs,
             )
         } else {
-            spawn_bot_actor(self.strategy, self.venue, self.buffer_size)
+            spawn_bot_actor(
+                self.strategy,
+                self.venue,
+                self.buffer_size,
+                self.account_state_config,
+                auto_sync_pairs,
+            )
         };
         let event_tx = actor.event_sender();
         let mut feed_handles = Vec::new();
@@ -1149,6 +1246,14 @@ impl<E: Send + 'static> BitbankBotRuntime<E> {
             .as_ref()
             .expect("bitbank bot runtime missing actor handle")
             .event_sender()
+    }
+
+    /// ランタイムが更新しているローカル口座・注文状態キャッシュを返す。
+    pub fn account_state(&self) -> &crate::account_state::AccountStateHandle {
+        self.bot_handle
+            .as_ref()
+            .expect("bitbank bot runtime missing actor handle")
+            .account_state()
     }
 
     pub async fn shutdown(mut self) -> Result<(), String> {
@@ -1714,7 +1819,10 @@ mod tests {
     async fn forward_bitbank_messages_emits_market_events() {
         let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
         let (tx, mut event_rx) = mpsc::channel::<(i64, BotEvent, tracing::Span)>(4);
-        let event_tx = BotEventSender { tx };
+        let event_tx = BotEventSender {
+            tx,
+            user_observer: None,
+        };
 
         inbound_tx
             .send(BitbankInboundMessage::Ticker(BitbankTickerResponse {
@@ -2095,6 +2203,743 @@ mod tests {
                 .any(|e| e["fields"]["event"] == "private_stream_terminated")
         );
     }
+
+    #[tokio::test]
+    async fn bot_runner_tracks_paper_user_events_and_matches_diagnostics() {
+        use crate::account_state::AccountSyncState;
+        use crate::order_domain::{BalanceSnapshot, DesiredLimitOrder};
+        use crate::paper_execution::{
+            PaperClock, PaperExecutionConfig, PaperExecutionEngine, PaperTradingVenue,
+        };
+        use crate::user_event::OrderStatus;
+
+        let engine = PaperExecutionEngine::new(
+            PaperExecutionConfig::bitbank_spot_default("btc_jpy").unwrap(),
+            PaperClock::Replay { now_ms: 0 },
+            vec![
+                BalanceSnapshot {
+                    asset: "btc".into(),
+                    free_amount: literal("0"),
+                    locked_amount: literal("0"),
+                    onhand_amount: literal("0"),
+                },
+                BalanceSnapshot {
+                    asset: "jpy".into(),
+                    free_amount: literal("1000"),
+                    locked_amount: literal("0"),
+                    onhand_amount: literal("1000"),
+                },
+            ],
+            None,
+        )
+        .map(|engine| seeded_engine(engine, 0))
+        .unwrap();
+
+        let (venue, diagnostics) = PaperTradingVenue::with_diagnostics(engine);
+        let venue = venue.with_user_events();
+
+        struct PlaceAndObserve {
+            placed: bool,
+            observed_open_on_order_new: bool,
+        }
+
+        impl BotStrategy<PaperTradingVenue> for PlaceAndObserve {
+            type CustomEvent = ();
+            type Error = String;
+
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                ctx: &BotContext<Self::CustomEvent, PaperTradingVenue>,
+            ) -> Result<(), Self::Error> {
+                match event {
+                    BotEvent::Custom(()) if !self.placed => {
+                        self.placed = true;
+                        ctx.venue()
+                            .place_order(
+                                DesiredLimitOrder::limit(
+                                    "btc_jpy".into(),
+                                    OrderSide::Buy,
+                                    literal("1"),
+                                    literal("100"),
+                                )
+                                .into(),
+                            )
+                            .await
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    BotEvent::User(UserEvent::OrderNew(orders)) => {
+                        let id = orders[0].order_id;
+                        if ctx.account_state().open_order(id).is_some() {
+                            self.observed_open_on_order_new = true;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut runner = BotRunner::new(
+            PlaceAndObserve {
+                placed: false,
+                observed_open_on_order_new: false,
+            },
+            venue,
+        )
+        .with_auto_account_sync(vec!["btc_jpy".into()]);
+
+        // Trigger initial auto-sync and place an order
+        runner
+            .process(10, None, BotEvent::Custom(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.account_state().sync_state(),
+            AccountSyncState::Synced
+        );
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+        assert_eq!(runner.account_state().open_orders("btc_jpy").len(), 1);
+        assert!(runner.strategy.as_ref().unwrap().observed_open_on_order_new);
+
+        // Execute full fill via market trade + watermark progression
+        runner
+            .process(
+                20,
+                None,
+                BotEvent::Market(MarketEvent::Transactions {
+                    pair: "btc_jpy".into(),
+                    transactions: vec![MarketTrade {
+                        amount: literal("1"),
+                        executed_at: 20,
+                        price: literal("100"),
+                        side: OrderSide::Sell,
+                        transaction_id: 1,
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+        runner.venue().advance_trade_watermark(20).unwrap();
+        runner.poll_replay().await.unwrap();
+
+        let diag = diagnostics.snapshot();
+        let cached = runner.account_state().snapshot();
+        assert!(cached.open_orders_for_pair("btc_jpy").is_empty());
+        assert_eq!(cached.open_orders_for_pair("btc_jpy"), diag.open_orders());
+        assert_eq!(cached.balances(), diag.balances());
+        assert_eq!(cached.recent_trades().len(), 1);
+        assert_eq!(cached.recent_closed_orders().len(), 1);
+        assert_eq!(
+            cached.recent_closed_orders()[0].status,
+            OrderStatus::FullyFilled
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_runner_auto_resyncs_on_stream_status_and_handles_sync_failure() {
+        use crate::account_state::AccountSyncState;
+        use crate::order_domain::{BalanceSnapshot, OpenOrder, OrderId, OrderType};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{
+            OrderStatus, UserOrderUpdate, UserStreamResyncReason, UserStreamStatus,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct MockSyncVenue {
+            calls: Arc<AtomicUsize>,
+            responses: Arc<Mutex<Vec<Result<AccountSnapshot, ()>>>>,
+        }
+
+        impl TradingVenue for MockSyncVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let next = self.responses.lock().unwrap().remove(0);
+                Box::pin(async move { next.map_err(|()| TradingVenueError::Unavailable) })
+            }
+
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct ObserveStrategy {
+            saw_order_in_handler: bool,
+        }
+
+        impl BotStrategy<MockSyncVenue> for ObserveStrategy {
+            type CustomEvent = ();
+            type Error = String;
+
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                ctx: &BotContext<Self::CustomEvent, MockSyncVenue>,
+            ) -> Result<(), Self::Error> {
+                if let BotEvent::User(UserEvent::OrderNew(orders)) = event
+                    && ctx.account_state().open_order(orders[0].order_id).is_some()
+                {
+                    self.saw_order_in_handler = true;
+                }
+                Ok(())
+            }
+        }
+
+        let snap_initial = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![BalanceSnapshot {
+                asset: "jpy".into(),
+                free_amount: literal("1000"),
+                locked_amount: literal("0"),
+                onhand_amount: literal("1000"),
+            }],
+            query: None,
+        };
+        let snap_resynced = AccountSnapshot {
+            open_orders: vec![OpenOrder {
+                order_id: OrderId(42),
+                pair: "btc_jpy".into(),
+                side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                remaining_amount: literal("0.5"),
+                price: Some(literal("5000000")),
+                post_only: Some(true),
+            }],
+            balances: vec![BalanceSnapshot {
+                asset: "jpy".into(),
+                free_amount: literal("500"),
+                locked_amount: literal("500"),
+                onhand_amount: literal("1000"),
+            }],
+            query: None,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let venue = MockSyncVenue {
+            calls: calls.clone(),
+            responses: Arc::new(Mutex::new(vec![
+                Ok(snap_initial),
+                Ok(snap_resynced),
+                Err(()),
+            ])),
+        };
+
+        let mut runner = BotRunner::new(
+            ObserveStrategy {
+                saw_order_in_handler: false,
+            },
+            venue,
+        )
+        .with_auto_account_sync(vec!["btc_jpy".into()]);
+
+        // 1. Initial sync on first event
+        runner
+            .process(10, None, BotEvent::Custom(()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+
+        // 2. OrderNew updates AccountState before strategy handle runs
+        let order_update = UserOrderUpdate {
+            order_id: OrderId(7),
+            pair: "btc_jpy".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            status: OrderStatus::Unfilled,
+            start_amount: Some(literal("0.1")),
+            remaining_amount: Some(literal("0.1")),
+            executed_amount: literal("0"),
+            price: Some(literal("5000000")),
+            average_price: literal("0"),
+            trigger_price: None,
+            post_only: Some(true),
+            user_cancelable: true,
+            ordered_at: 20,
+            executed_at: None,
+            canceled_at: None,
+            expire_at: None,
+            triggered_at: None,
+        };
+        runner
+            .process(
+                20,
+                None,
+                BotEvent::User(UserEvent::OrderNew(vec![order_update])),
+            )
+            .await
+            .unwrap();
+        assert!(runner.strategy.as_ref().unwrap().saw_order_in_handler);
+        assert!(runner.account_state().open_order(OrderId(7)).is_some());
+
+        // 3. Reconnected triggers automatic resync and replaces stale state
+        runner
+            .process(
+                30,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Reconnected {
+                    reason: UserStreamResyncReason::TransportError,
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+        assert!(runner.account_state().open_order(OrderId(7)).is_none());
+        assert!(runner.account_state().open_order(OrderId(42)).is_some());
+
+        // 4. EventDropped triggers resync; if sync fails, bot continues with NeedsResync
+        runner
+            .process(
+                40,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                    reason: UserStreamResyncReason::DecodeFailed,
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            runner.account_state().sync_state(),
+            AccountSyncState::NeedsResync {
+                reason: UserStreamResyncReason::DecodeFailed
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_runner_without_auto_sync_does_not_call_account_snapshot() {
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{UserStreamResyncReason, UserStreamStatus};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct CountingVenue(Arc<AtomicUsize>);
+
+        impl TradingVenue for CountingVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<CountingVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, CountingVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runner = BotRunner::new(Noop, CountingVenue(calls.clone()));
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Connected)),
+            )
+            .await
+            .unwrap();
+        runner
+            .process(
+                20,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Reconnected {
+                    reason: UserStreamResyncReason::TransportError,
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(runner.account_state().needs_resync());
+    }
+
+    #[tokio::test]
+    async fn bot_runner_retries_auto_sync_after_ambiguous_in_flight_event() {
+        use crate::order_domain::{BalanceSnapshot, OrderId, OrderType};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{OrderStatus, UserOrderUpdate};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct AmbiguousOnceVenue {
+            calls: Arc<AtomicUsize>,
+            account_state: Arc<std::sync::Mutex<Option<crate::account_state::AccountStateHandle>>>,
+        }
+
+        impl TradingVenue for AmbiguousOnceVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                let handle = self.account_state.lock().unwrap().clone();
+                Box::pin(async move {
+                    if attempt == 0
+                        && let Some(h) = handle
+                    {
+                        // Simulate an order event arriving while the first snapshot is in-flight
+                        h.apply_user_event(
+                            &UserEvent::OrderNew(vec![UserOrderUpdate {
+                                order_id: OrderId(55),
+                                pair: "btc_jpy".into(),
+                                side: OrderSide::Buy,
+                                order_type: OrderType::Limit,
+                                status: OrderStatus::Unfilled,
+                                start_amount: Some(literal("0.1")),
+                                remaining_amount: Some(literal("0.1")),
+                                executed_amount: literal("0"),
+                                price: Some(literal("5000000")),
+                                average_price: literal("0"),
+                                trigger_price: None,
+                                post_only: Some(true),
+                                user_cancelable: true,
+                                ordered_at: 10,
+                                executed_at: None,
+                                canceled_at: None,
+                                expire_at: None,
+                                triggered_at: None,
+                            }]),
+                            Some(10),
+                        );
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<AmbiguousOnceVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, AmbiguousOnceVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let holder = Arc::new(std::sync::Mutex::new(None));
+        let venue = AmbiguousOnceVenue {
+            calls: calls.clone(),
+            account_state: holder.clone(),
+        };
+        let mut runner = BotRunner::new(Noop, venue).with_auto_account_sync(vec!["btc_jpy".into()]);
+        *holder.lock().unwrap() = Some(runner.account_state().clone());
+
+        runner
+            .process(10, None, BotEvent::Custom(()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+    }
+
+    #[tokio::test]
+    async fn bot_runner_reconciles_queued_user_events_before_auto_sync_completes() {
+        use crate::order_domain::{BalanceSnapshot, OpenOrder, OrderId, OrderType};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{OrderStatus, UserOrderUpdate};
+
+        #[derive(Clone)]
+        struct SnapshotVenue;
+        impl TradingVenue for SnapshotVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                Box::pin(async {
+                    Ok(AccountSnapshot {
+                        open_orders: vec![OpenOrder {
+                            order_id: OrderId(88),
+                            pair: "btc_jpy".into(),
+                            side: OrderSide::Buy,
+                            order_type: OrderType::Limit,
+                            remaining_amount: literal("0.5"),
+                            price: Some(literal("5000000")),
+                            post_only: Some(true),
+                        }],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("750"),
+                            locked_amount: literal("250"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<SnapshotVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, SnapshotVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let mut runner =
+            BotRunner::new(Noop, SnapshotVenue).with_auto_account_sync(vec!["btc_jpy".into()]);
+
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::OrderNew(vec![UserOrderUpdate {
+                    order_id: OrderId(88),
+                    pair: "btc_jpy".into(),
+                    side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                    status: OrderStatus::Unfilled,
+                    start_amount: Some(literal("1.0")),
+                    remaining_amount: Some(literal("1.0")),
+                    executed_amount: literal("0"),
+                    price: Some(literal("5000000")),
+                    average_price: literal("0"),
+                    trigger_price: None,
+                    post_only: Some(true),
+                    user_cancelable: true,
+                    ordered_at: 5,
+                    executed_at: None,
+                    canceled_at: None,
+                    expire_at: None,
+                    triggered_at: None,
+                }])),
+            )
+            .await
+            .unwrap();
+
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+        assert_eq!(
+            runner
+                .account_state()
+                .open_order(OrderId(88))
+                .unwrap()
+                .remaining_amount(),
+            literal("0.5")
+        );
+    }
+
+    #[tokio::test]
+    async fn live_actor_reconciles_channel_queued_user_events_during_handler_wait() {
+        use crate::order_domain::BalanceSnapshot;
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct LiveMockVenue;
+        impl TradingVenue for LiveMockVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                Box::pin(async {
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("900"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("900"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, ()> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct BlockingStrategy {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            synced_done: Arc<Notify>,
+        }
+
+        impl BotStrategy<LiveMockVenue> for BlockingStrategy {
+            type CustomEvent = ();
+            type Error = String;
+
+            async fn handle_event(
+                &mut self,
+                event: BotEvent<Self::CustomEvent>,
+                ctx: &BotContext<Self::CustomEvent, LiveMockVenue>,
+            ) -> Result<(), Self::Error> {
+                if matches!(event, BotEvent::Custom(())) {
+                    self.entered.notify_one();
+                    // Wait until an older BalanceUpdated is pushed into the MPSC channel
+                    self.release.notified().await;
+                    // Perform sync while the older BalanceUpdated is still sitting in event_rx
+                    ctx.account_state()
+                        .sync(ctx.venue(), "btc_jpy")
+                        .await
+                        .map_err(|e| format!("{e:?}"))?;
+                    self.synced_done.notify_one();
+                }
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let synced_done = Arc::new(Notify::new());
+        let runtime = BitbankBotBuilder::new(
+            BlockingStrategy {
+                entered: entered.clone(),
+                release: release.clone(),
+                synced_done: synced_done.clone(),
+            },
+            LiveMockVenue,
+        )
+        .spawn();
+
+        let account_state = runtime.account_state().clone();
+        let sender = runtime.event_sender();
+        sender.send(BotEvent::Custom(())).await.unwrap();
+        entered.notified().await;
+
+        // While handler is suspended (event_rx.recv() disabled), send an older BalanceUpdated.
+        // LiveUserEventObserver applies it immediately before it sits in the MPSC channel.
+        sender
+            .send(BotEvent::User(UserEvent::BalanceUpdated(vec![
+                BalanceSnapshot {
+                    asset: "jpy".into(),
+                    free_amount: literal("100"),
+                    locked_amount: literal("0"),
+                    onhand_amount: literal("100"),
+                },
+            ])))
+            .await
+            .unwrap();
+        assert_eq!(
+            account_state.balance("jpy").unwrap().free_amount,
+            literal("100")
+        );
+
+        // Allow handler to run sync() -> gets newer balance 900, then exits and drains event_rx.
+        release.notify_one();
+        synced_done.notified().await;
+        runtime.shutdown().await.unwrap();
+
+        // The older BalanceUpdated drained from event_rx must NOT overwrite the newer 900 snapshot.
+        assert_eq!(
+            account_state.balance("jpy").unwrap().free_amount,
+            literal("900")
+        );
+        assert!(account_state.is_pair_synced("btc_jpy"));
+    }
 }
 
 /// 記録セッション内の入力を識別するセッションIDとsequence。
@@ -2191,6 +3036,11 @@ pub struct BotRunner<S: BotStrategy<V>, V: TradingVenue> {
     active: Option<ActiveHandler<S, V>>,
     delivery: std::collections::VecDeque<QueuedEvent<S::CustomEvent>>,
     venue: V,
+    account_state: crate::account_state::AccountStateHandle,
+    auto_sync_pairs: Vec<String>,
+    auto_sync_pending: bool,
+    auto_sync_trigger: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending_sync: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     last_time: Option<i64>,
     simulation_mode: bool,
     replay_clock: std::sync::Arc<std::sync::atomic::AtomicI64>,
@@ -2218,6 +3068,11 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             active: None,
             delivery: Default::default(),
             venue,
+            account_state: crate::account_state::AccountStateHandle::new(),
+            auto_sync_pairs: Vec::new(),
+            auto_sync_pending: false,
+            auto_sync_trigger: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_sync: None,
             last_time: None,
             simulation_mode: false,
             replay_clock: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -2230,6 +3085,24 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             next_scheduled_id: 0,
             scheduled_tick: None,
         }
+    }
+    /// ローカル口座・注文状態キャッシュの保持上限を設定する。
+    pub fn with_account_state_config(
+        mut self,
+        config: crate::account_state::AccountStateConfig,
+    ) -> Self {
+        self.account_state = crate::account_state::AccountStateHandle::with_config(config);
+        self
+    }
+    /// 起動時およびストリーム接続・再接続・イベント欠落時に、指定ペアの
+    /// `account_snapshot` を自動取得してローカル口座・注文状態キャッシュを同期する。
+    pub fn with_auto_account_sync(mut self, pairs: Vec<String>) -> Self {
+        self.auto_sync_pending = !pairs.is_empty();
+        self.auto_sync_pairs = pairs;
+        self
+    }
+    pub fn account_state(&self) -> &crate::account_state::AccountStateHandle {
+        &self.account_state
     }
     pub fn venue(&self) -> &V {
         &self.venue
@@ -2268,6 +3141,24 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             .min()
             .map(|t| self.last_time.map_or(t, |now| now.max(t)))
     }
+    fn observe_user_event(&mut self, event: &BotEvent<S::CustomEvent>, received_at_ms: i64) {
+        if let BotEvent::User(user_event) = event {
+            self.account_state
+                .apply_user_event(user_event, Some(received_at_ms));
+            if !self.auto_sync_pairs.is_empty()
+                && matches!(
+                    user_event,
+                    UserEvent::StreamStatus(
+                        crate::user_event::UserStreamStatus::Connected
+                            | crate::user_event::UserStreamStatus::Reconnected { .. }
+                            | crate::user_event::UserStreamStatus::EventDropped { .. }
+                    )
+                )
+            {
+                self.auto_sync_pending = true;
+            }
+        }
+    }
     pub(crate) fn drain_venue_user_events(
         &mut self,
         recovery: bool,
@@ -2295,10 +3186,12 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                     })
                 });
             }
+            let event = BotEvent::User(user_event);
+            self.observe_user_event(&event, received_at_ms);
             self.delivery.push_back(QueuedEvent {
                 source_span: tracing::Span::current(),
                 received_at_ms,
-                event: BotEvent::User(user_event),
+                event,
                 input_id: None,
                 market_id: None,
                 derived: false,
@@ -2307,37 +3200,158 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         }
         Ok(())
     }
+    fn poll_auto_sync(&mut self, waker: &std::task::Waker, replay: bool) {
+        loop {
+            if self
+                .auto_sync_trigger
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.auto_sync_pending = true;
+            }
+            if self.pending_sync.is_none()
+                && self.auto_sync_pending
+                && !self.auto_sync_pairs.is_empty()
+            {
+                const MAX_AMBIGUOUS_SYNC_ATTEMPTS: usize = 3;
+                self.auto_sync_pending = false;
+                let venue = self.venue.strategy_view();
+                let account_state = self.account_state.clone();
+                let pairs = self.auto_sync_pairs.clone();
+                self.pending_sync = Some(Box::pin(
+                    async move {
+                        'pairs: for pair in pairs {
+                            for attempt in 1..=MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                                tracing::debug!(
+                                    event = "account_state_sync_started",
+                                    pair = %crate::telemetry::safe(&pair),
+                                    attempt
+                                );
+                                match account_state.sync(&venue, &pair).await {
+                                    Ok(_) if account_state.is_pair_synced(&pair) => {
+                                        tracing::debug!(
+                                            event = "account_state_sync_finished",
+                                            pair = %crate::telemetry::safe(&pair),
+                                            attempt
+                                        );
+                                        continue 'pairs;
+                                    }
+                                    Ok(_) => {
+                                        if attempt < MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                                            tracing::debug!(
+                                                event = "account_state_sync_retrying",
+                                                pair = %crate::telemetry::safe(&pair),
+                                                attempt,
+                                                max_attempts = MAX_AMBIGUOUS_SYNC_ATTEMPTS,
+                                                reason_code = "ambiguous_in_flight_events"
+                                            );
+                                            if !replay {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(
+                                                        50 * attempt as u64,
+                                                    ),
+                                                )
+                                                .await;
+                                            }
+                                            continue;
+                                        }
+                                        tracing::warn!(
+                                            event = "account_state_sync_failed",
+                                            pair = %crate::telemetry::safe(&pair),
+                                            reason_code = "ambiguous_in_flight_events",
+                                            action = "keep_unsynced"
+                                        );
+                                        break 'pairs;
+                                    }
+                                    Err(err) => {
+                                        let (reason_code, _, _) =
+                                            crate::error_diagnostics::venue(&err);
+                                        tracing::warn!(
+                                            event = "account_state_sync_failed",
+                                            pair = %crate::telemetry::safe(&pair),
+                                            reason_code,
+                                            action = "keep_unsynced"
+                                        );
+                                        break 'pairs;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .in_current_span(),
+                ));
+            }
+            let Some(sync_fut) = self.pending_sync.as_mut() else {
+                return;
+            };
+            let context = crate::execution_recording::RecordingContext {
+                event_time_ms: Some(
+                    self.last_time
+                        .unwrap_or_else(|| crate::execution_recording::timestamp_ms() as i64),
+                ),
+                replay_clock: self.last_time.map(|_| self.replay_clock.clone()),
+                ..Default::default()
+            };
+            let polled = crate::execution_recording::sync_scope(context, || {
+                use std::future::Future;
+                let mut cx = std::task::Context::from_waker(waker);
+                if replay {
+                    std::pin::pin!(tokio::task::unconstrained(sync_fut.as_mut())).poll(&mut cx)
+                } else {
+                    sync_fut.as_mut().poll(&mut cx)
+                }
+            });
+            match polled {
+                std::task::Poll::Ready(()) => {
+                    self.pending_sync = None;
+                    if !self.auto_sync_pending {
+                        return;
+                    }
+                }
+                std::task::Poll::Pending => return,
+            }
+        }
+    }
     /// 現時刻で戦略をpollし、模擬注文待ちの場合だけ呼出元へ制御を戻す。
     /// 通常のasync処理は従来どおり時刻を固定して完了を待つ。
     pub async fn poll_replay(&mut self) -> Result<(), BotRunError<S::Error>> {
         self.venue.set_replay_driver(true);
         self.drain_venue_user_events(false)?;
-        if self.active.is_none() && self.delivery.is_empty() {
-            return Ok(());
-        }
         let waker = std::task::Waker::from(std::sync::Arc::new(RunnerWake(self.wake.clone())));
         self.venue.set_replay_waker(Some(waker.clone()));
+        self.poll_auto_sync(&waker, true);
+        if self.active.is_none() && self.delivery.is_empty() && self.pending_sync.is_none() {
+            return Ok(());
+        }
         loop {
             self.drain_venue_user_events(false)?;
+            self.poll_auto_sync(&waker, true);
             self.start_handler(true)?;
-            if self.active.is_none() {
+            self.poll_auto_sync(&waker, true);
+            if self.active.is_none() && self.pending_sync.is_none() {
                 return Ok(());
             }
-            let polled = self.poll_active(&mut std::task::Context::from_waker(&waker));
-            if let std::task::Poll::Ready((strategy, result)) = polled {
-                self.strategy = Some(strategy);
-                self.finish_handler(result)?;
-                continue;
+            if self.active.is_some() {
+                let polled = self.poll_active(&mut std::task::Context::from_waker(&waker));
+                if let std::task::Poll::Ready((strategy, result)) = polled {
+                    self.strategy = Some(strategy);
+                    self.finish_handler(result)?;
+                    continue;
+                }
             }
             // 模擬操作が登録済みでも、戦略の子タスクが未実行の場合がある。
             // 時計を進める前に実行機会を与え、同時刻の要求を登録させる。
             tokio::task::yield_now().await;
-            if let std::task::Poll::Ready((strategy, result)) =
-                self.poll_active(&mut std::task::Context::from_waker(&waker))
+            self.poll_auto_sync(&waker, true);
+            if self.active.is_some()
+                && let std::task::Poll::Ready((strategy, result)) =
+                    self.poll_active(&mut std::task::Context::from_waker(&waker))
             {
                 self.strategy = Some(strategy);
                 self.finish_handler(result)?;
                 continue;
+            }
+            if self.active.is_none() && self.pending_sync.is_none() {
+                return Ok(());
             }
             if self.venue.next_internal_time().is_some() || self.venue.has_pending_operations() {
                 return Ok(());
@@ -2430,6 +3444,24 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         inherited_market_id: Option<u64>,
         derived: bool,
     ) -> Result<(), BotRunError<S::Error>> {
+        self.ingest_inner(
+            input_id,
+            event,
+            recovery,
+            inherited_market_id,
+            derived,
+            true,
+        )
+    }
+    fn ingest_inner(
+        &mut self,
+        input_id: Option<InputId>,
+        event: BotEvent<S::CustomEvent>,
+        recovery: bool,
+        inherited_market_id: Option<u64>,
+        derived: bool,
+        observe_user: bool,
+    ) -> Result<(), BotRunError<S::Error>> {
         self.ensure_delivery_capacity(1)?;
         let recorder = self.venue.recorder();
         let market_id = if matches!(event, BotEvent::Market(_)) {
@@ -2462,6 +3494,9 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             }
             Ok::<(), BotRunError<S::Error>>(())
         })?;
+        if observe_user {
+            self.observe_user_event(&event, received_at_ms);
+        }
         self.delivery.push_back(QueuedEvent {
             source_span: tracing::Span::current(),
             received_at_ms,
@@ -2500,6 +3535,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             }))
             });
         }
+        self.observe_user_event(&event, received_at_ms);
         self.delivery.push_back(QueuedEvent {
             source_span: tracing::Span::current(),
             received_at_ms,
@@ -2551,7 +3587,9 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         self.venue.set_replay_waker(Some(waker.clone()));
         loop {
             self.drain_venue_user_events(true)?;
+            self.poll_auto_sync(&waker, false);
             self.start_handler(false)?;
+            self.poll_auto_sync(&waker, false);
             if self.active.is_none() {
                 return Ok(());
             }
@@ -2575,7 +3613,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         let _release = ReleaseDriver(self.venue.clone());
         if replay {
             self.poll_replay().await?;
-            while self.active.is_some() {
+            while self.active.is_some() || self.pending_sync.is_some() {
                 let Some(t) = self.venue.next_internal_time() else {
                     break;
                 };
@@ -2588,9 +3626,12 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
             }
             return Ok(());
         }
+        let waker = std::task::Waker::from(std::sync::Arc::new(RunnerWake(self.wake.clone())));
         loop {
             self.drain_venue_user_events(false)?;
+            self.poll_auto_sync(&waker, false);
             self.start_handler(false)?;
+            self.poll_auto_sync(&waker, false);
             if self.active.is_none() {
                 return Ok(());
             }
@@ -2662,6 +3703,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         }));
         let ctx = BotContext {
             venue: self.venue.strategy_view(),
+            account_state: self.account_state.clone(),
             received_at_ms: entry.received_at_ms,
             time: replay.then(|| self.replay_clock.clone()),
             pending: pending.clone(),
@@ -2867,13 +3909,22 @@ fn spawn_simulation_actor<S: BotStrategy<V>, V: TradingVenue>(
     buffer: usize,
     mut raw_rx: mpsc::Receiver<TimedBitbankMessage>,
     input_failed: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    account_state_config: crate::account_state::AccountStateConfig,
+    auto_sync_pairs: Vec<String>,
 ) -> BotHandle<S::CustomEvent> {
     let (tx, mut event_rx) = mpsc::channel(buffer);
-    let event_tx = BotEventSender { tx };
+    let event_tx = BotEventSender {
+        tx,
+        user_observer: None,
+    };
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let run_id = crate::telemetry::next_id();
     let span = tracing::info_span!("bot", run_id, mode = "simulation");
     let handle_span = span.clone();
+    let mut runner = BotRunner::new(strategy, venue.clone())
+        .with_account_state_config(account_state_config)
+        .with_auto_account_sync(auto_sync_pairs);
+    let account_state = runner.account_state().clone();
     let join_handle = tokio::spawn(async move {
         let _lifetime = crate::telemetry::TaskLifetime("bot");
         tracing::info!(event = "bot_started", library_version = env!("CARGO_PKG_VERSION"));
@@ -2889,7 +3940,6 @@ fn spawn_simulation_actor<S: BotStrategy<V>, V: TradingVenue>(
             tracing::error!(event = "bot_failed", stage = "initialization", reason_code = crate::error_diagnostics::venue(&e).0, action = "stop_bot");
             format!("{e:?}")
         })?;
-        let mut runner = BotRunner::new(strategy, venue);
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
         loop {
@@ -2970,6 +4020,7 @@ fn spawn_simulation_actor<S: BotStrategy<V>, V: TradingVenue>(
     }.instrument(span).with_current_subscriber());
     BotHandle {
         event_tx,
+        account_state,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
         span: handle_span,

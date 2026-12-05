@@ -93,6 +93,7 @@ spanはINFOで有効になります。JSON出力では `spans` 配列で親子�
 | `private_stream_state`, `private_stream_recovered`, `private_stream_stopped` | INFO/DEBUG: Private Stream の接続・再接続・復旧・終了 | state, reason_code, stage, failure_count, action |
 | `private_stream_connect_failed`, `private_stream_retrying`, `private_stream_auth_retry`, `private_stream_decode_failed`, `private_stream_conversion_failed`, `private_stream_unavailable` | WARN: 接続再試行・トークン再取得・デコード/変換失敗・未対応 venue | reason_code, http_status, exchange_code, field, retry_delay_ms, failure_count, suppressed_count, action |
 | `private_stream_terminated` | ERROR: 認証失敗等による Private Stream 停止 | reason_code, http_status, exchange_code, action |
+| `account_state_sync_started`, `account_state_sync_retrying`, `account_state_sync_finished`, `account_state_sync_failed` | DEBUG: 自動アカウント状態同期の開始・再試行・完了、WARN: 同期失敗（未同期状態を維持して継続） | pair, attempt, max_attempts, reason_code, action |
 
 | `ws_decode_failed`, `ws_delivery_failed`, `ws_delivery_closed` | WARN: 不正入力・満杯、DEBUG: 受信先終了 | reason |
 | `market_conversion_failed` | WARN: 変換できない入力を破棄 | pair, message_type, error_kind, reason_code, field, side, level_index, transaction_index, transaction_id, event_time_ms, sequence_id, action, failure_count, suppressed_count |
