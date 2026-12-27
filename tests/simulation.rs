@@ -775,6 +775,61 @@ async fn strategy_handle_cannot_read_or_drive_internal_market_state() {
 }
 
 #[tokio::test]
+async fn delayed_placement_respects_book_invalidation_at_request() {
+    use bitbankutil_rs::{market_event::MarketDepthSnapshot, trading_venue::TradingVenueError};
+
+    let v = venue(
+        0,
+        PaperLatencyConfig {
+            placement: PaperOperationLatency {
+                entry_ms: 10,
+                response_ms: 0,
+            },
+            ..Default::default()
+        },
+    );
+    v.begin_simulation().unwrap();
+    v.on_simulation_market(
+        &MarketEvent::DepthUpdated {
+            pair: "btc_jpy".into(),
+            depth: MarketDepthSnapshot::empty(),
+        },
+        0,
+    )
+    .unwrap();
+    let mut order = v.place_order(
+        DesiredLimitOrder::limit("btc_jpy".into(), OrderSide::Buy, 1.into(), 100.into()).into(),
+    );
+    std::future::poll_fn(|cx| {
+        assert!(order.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    v.on_simulation_market(
+        &MarketEvent::DepthUpdated {
+            pair: "btc_jpy".into(),
+            depth: MarketDepthSnapshot::new(
+                [(110.into(), 1.into())].into(),
+                [(90.into(), 1.into())].into(),
+                1,
+            ),
+        },
+        1,
+    )
+    .unwrap();
+    v.process_internal_events(10).unwrap();
+    assert!(matches!(
+        order.await,
+        Err(TradingVenueError::Paper(
+            PaperExecutionError::ExecutionModelUnavailable(PaperModelUnavailable::MissingBook)
+        ))
+    ));
+    let status = v.paper_settlement_status().unwrap();
+    assert!(status.model_issues.is_empty());
+    assert!(!status.unsettled);
+}
+
+#[tokio::test]
 async fn late_input_is_sticky_and_identical_old_retransmission_is_ignored() {
     let v = venue(0, Default::default());
     v.begin_simulation().unwrap();

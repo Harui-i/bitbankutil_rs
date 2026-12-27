@@ -49,6 +49,7 @@ enum Internal {
     Place {
         id: u64,
         order: DesiredLimitOrder,
+        requested_without_book: bool,
         response_at: i64,
         reply: Reply<PlacedOrder>,
     },
@@ -1054,13 +1055,18 @@ fn process_events(
                 Internal::Place {
                     id,
                     order,
+                    requested_without_book,
                     response_at,
                     reply,
                 } => {
-                    let (result, user_events) = match e
-                        .place_order_with_user_events(order, s.user_events_enabled)
-                        .map_err(TradingVenueError::Paper)
-                    {
+                    let placement = if requested_without_book {
+                        Err(PaperExecutionError::ExecutionModelUnavailable(
+                            PaperModelUnavailable::MissingBook,
+                        ))
+                    } else {
+                        e.place_order_with_user_events(order, s.user_events_enabled)
+                    };
+                    let (result, user_events) = match placement.map_err(TradingVenueError::Paper) {
                         Ok((placed, events)) => (Ok(placed), events),
                         Err(err) => (Err(err), Vec::new()),
                     };
@@ -1204,16 +1210,6 @@ fn enqueue_place(
     order: DesiredLimitOrder,
     reply: Reply<PlacedOrder>,
 ) -> Result<(), TradingVenueError> {
-    if !e.settlement_issues.is_empty() {
-        return Err(TradingVenueError::Paper(
-            PaperExecutionError::InvalidTradeStream,
-        ));
-    }
-    if e.queue_model.invalid_book.is_some() {
-        return Err(TradingVenueError::Paper(
-            PaperExecutionError::ExecutionModelUnavailable(PaperModelUnavailable::MissingBook),
-        ));
-    }
     let (now, entry, response) = request_times(e, s.latency.placement)?;
     let id = s
         .operation
@@ -1236,6 +1232,8 @@ fn enqueue_place(
         Internal::Place {
             id,
             order,
+            // 復旧後に受付期限が来ても、板の無効中に出した注文は拒否する。
+            requested_without_book: e.queue_model.invalid_book.is_some(),
             response_at: response,
             reply,
         },
