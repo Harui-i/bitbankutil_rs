@@ -661,7 +661,6 @@ mod tests {
         let initial = convert().unwrap();
         assert!(matches!(&initial, MarketEvent::DepthUpdated { depth, .. } if depth.is_complete()));
         engine.apply_market_event(&initial);
-        assert!(engine.place_order(order()).is_ok());
         let gap = convert().unwrap();
         assert!(matches!(&gap, MarketEvent::DepthUpdated { depth, .. } if !depth.is_complete()));
         engine.apply_market_event(&gap);

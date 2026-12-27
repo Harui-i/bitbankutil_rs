@@ -3511,7 +3511,7 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
         }
         Ok(())
     }
-    /// シミュレータで適用済みの市場情報を、元の受信時刻で配送する。
+    /// シミュレータで適用済みの市場情報を、元の受信時刻を保持して配送する。
     pub(crate) fn enqueue_simulation_delivery(
         &mut self,
         received_at_ms: i64,
@@ -3928,7 +3928,7 @@ fn spawn_simulation_actor<S: BotStrategy<V>, V: TradingVenue>(
     let join_handle = tokio::spawn(async move {
         let _lifetime = crate::telemetry::TaskLifetime("bot");
         tracing::info!(event = "bot_started", library_version = env!("CARGO_PKG_VERSION"));
-        let mut driver = crate::simulation::SimulationDriver::new(
+        let mut driver = crate::simulation::SimulationDriver::new_realtime_paper(
             venue.simulation_config().unwrap(),
             venue.simulation_time_model(),
         )

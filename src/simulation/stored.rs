@@ -184,6 +184,7 @@ impl<C> StoredEvents<C> {
                 Ok((
                     key,
                     Delivery {
+                        received_at_ms: key.0,
                         source_span: tracing::Span::none(),
                         id,
                         event: match event {

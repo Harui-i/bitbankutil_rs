@@ -411,8 +411,10 @@ impl PaperExecutionEngine {
             Ok(evidence) => evidence,
             Err(reason) => {
                 if let PaperRejectReason::ExecutionModelUnavailable(ref unavailable) = reason {
-                    self.queue_model
-                        .issue(&format!("admission unavailable: {unavailable:?}"));
+                    if self.queue_model.invalid_book.is_none() {
+                        self.queue_model
+                            .issue(&format!("admission unavailable: {unavailable:?}"));
+                    }
                 }
                 if let Some(recorder) = &self.recorder {
                     recorder.record_lazy("paper_queue_rejection", || serde_json::json!({"order":order,"reason":reason,"exchange_ms":exchange_now,"book":self.queue_model.evidence(),"observed_market_mode":self.queue_model.observed_mode()}));
@@ -624,6 +626,7 @@ impl PaperExecutionEngine {
             event,
             received_local_ms,
             false,
+            false,
             |_, _| {},
         )
         .0
@@ -634,6 +637,7 @@ impl PaperExecutionEngine {
         event: &MarketEvent,
         received_local_ms: Option<i64>,
         emit_user_events: bool,
+        has_pending_operations: bool,
         before_settlement: impl FnOnce(&Self, i64),
     ) -> (Vec<PaperEvent>, Vec<UserEvent>) {
         let received_exchange_ms = match self.exchange_now_ms() {
@@ -662,11 +666,19 @@ impl PaperExecutionEngine {
                 PaperClock::Replay { now_ms } => now_ms,
                 PaperClock::Realtime => crate::execution_recording::timestamp_ms() as i64,
             };
-            self.queue_model.observe_book(
+            let invalid = self.queue_model.observe_book(
                 depth,
                 received_local_ms.unwrap_or(local_ms),
                 received_exchange_ms,
             );
+            if let Some(reason) = invalid
+                && (has_pending_operations
+                    || !self.open_orders.is_empty()
+                    || !self.cancel_at.is_empty()
+                    || !self.buffered_trades.is_empty())
+            {
+                self.mark_incomplete(format!("FIFO evidence lost: {reason}"));
+            }
             self.record_queue(false);
             if let Some(recorder) = &self.recorder {
                 recorder.record_lazy("paper_queue_book", || serde_json::json!({"model":self.execution_model(),"book":self.queue_model.evidence(),"issues":self.queue_model.issues}));
@@ -1457,6 +1469,7 @@ impl From<PaperRejectReason> for PaperExecutionError {
 #[cfg(test)]
 mod tests {
     use crate::book_units::*;
+    use crate::market_event::MarketDepthSnapshot;
     #[test]
     fn replay_skips_staged_cancellation_account_but_preserves_errors() {
         use super::*;
@@ -1574,6 +1587,82 @@ mod tests {
                 0,
             ),
         });
+    }
+
+    #[test]
+    fn invalid_book_without_exposure_blocks_placement_until_valid_snapshot() {
+        let mut engine = engine_with_balances(1.into(), 1000.into());
+        engine.simulation_active = true;
+        let order =
+            DesiredLimitOrder::limit("btc_jpy".into(), OrderSide::Buy, 1.into(), 100.into());
+        for (depth, reason) in [
+            (MarketDepthSnapshot::empty(), "incomplete observed book"),
+            (
+                MarketDepthSnapshot::new(Default::default(), Default::default(), 0),
+                "observed book missing a side",
+            ),
+            (
+                MarketDepthSnapshot::new(
+                    [(100.into(), 1.into())].into(),
+                    [(101.into(), 1.into())].into(),
+                    0,
+                ),
+                "locked or crossed observed book",
+            ),
+            (
+                MarketDepthSnapshot::new(
+                    [(100.into(), 1.into())].into(),
+                    [(0.into(), 1.into())].into(),
+                    0,
+                ),
+                "nonpositive price in observed book",
+            ),
+        ] {
+            engine.apply_market_event(&MarketEvent::DepthUpdated {
+                pair: "btc_jpy".into(),
+                depth,
+            });
+            assert_eq!(engine.queue_model.issues, [reason]);
+            assert!(engine.current_unsettled());
+            assert_eq!(
+                engine.place_order(order.clone()),
+                Err(PaperExecutionError::ExecutionModelUnavailable(
+                    PaperModelUnavailable::MissingBook
+                )),
+            );
+        }
+        seed_book(&mut engine);
+        assert!(!engine.current_unsettled());
+        assert!(engine.place_order(order).is_ok());
+    }
+
+    #[test]
+    fn valid_snapshot_cannot_restore_fifo_after_gap_with_open_order() {
+        let mut engine = engine_with_balances(1.into(), 1000.into());
+        engine.simulation_active = true;
+        let order =
+            DesiredLimitOrder::limit("btc_jpy".into(), OrderSide::Buy, 1.into(), 100.into());
+        engine.place_order(order.clone()).unwrap();
+        engine.apply_market_event(&MarketEvent::DepthUpdated {
+            pair: "btc_jpy".into(),
+            depth: MarketDepthSnapshot::empty(),
+        });
+        seed_book(&mut engine);
+        assert!(engine.queue_model.evidence().is_some());
+        assert!(engine.current_unsettled());
+        assert_eq!(
+            engine.settlement_issues,
+            ["FIFO evidence lost: incomplete observed book"]
+        );
+        assert_eq!(engine.open_orders.len(), 1);
+        assert_eq!(
+            engine.advance_trade_watermark(1),
+            Err(PaperExecutionError::InvalidTradeStream)
+        );
+        assert_eq!(
+            engine.place_order(order),
+            Err(PaperExecutionError::InvalidTradeStream)
+        );
     }
 
     #[test]

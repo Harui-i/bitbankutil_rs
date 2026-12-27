@@ -88,6 +88,8 @@ pub(super) struct QueueModel {
     order_levels: BTreeMap<OrderId, LevelKey>,
     removed_segments: u64,
     pub issues: Vec<String>,
+    pub invalid_book: Option<&'static str>,
+    last_book_timestamp: Option<i64>,
 }
 
 #[cfg(test)]
@@ -145,51 +147,81 @@ impl QueueModel {
             self.issues.push(reason.to_owned());
         }
     }
-    pub fn observe_book(&mut self, depth: &MarketDepthSnapshot, local_ms: i64, exchange_now: i64) {
-        // empty/incompleteは接続世代の無効化も表す。timestamp=0でも古い完全板を温存しない。
+    fn invalidate_book(&mut self, reason: &'static str) {
+        self.book = None;
+        self.clear_book_issue();
+        self.invalid_book = Some(reason);
+        self.issue(reason);
+    }
+
+    fn clear_book_issue(&mut self) {
+        if let Some(reason) = self.invalid_book.take() {
+            self.issues.retain(|issue| issue != reason);
+        }
+    }
+
+    pub fn observe_book(
+        &mut self,
+        depth: &MarketDepthSnapshot,
+        local_ms: i64,
+        exchange_now: i64,
+    ) -> Option<&'static str> {
+        // 不完全板は接続世代の無効化も表す。timestamp=0でも古い板を温存しない。
         if !depth.is_complete() {
-            self.book = None;
-            self.issue("incomplete observed book");
-            return;
+            let reason = "incomplete observed book";
+            self.invalidate_book(reason);
+            return Some(reason);
         }
         if self
-            .book
-            .as_ref()
-            .is_some_and(|b| depth.last_timestamp() < b.evidence.exchange_at_ms)
+            .last_book_timestamp
+            .is_some_and(|last| depth.last_timestamp() < last)
         {
-            // 受信が逆順でも新しい観測板を古いsnapshotへ巻き戻さない。
-            return;
+            return None;
         }
+        self.last_book_timestamp = Some(depth.last_timestamp());
         let parsed = (|| {
             let evidence = PaperBookEvidence {
                 exchange_at_ms: depth.last_timestamp(),
                 received_at_ms: local_ms,
-                best_bid: depth.highest_price(OrderSide::Buy)?,
-                best_ask: depth.lowest_price(OrderSide::Sell)?,
-                lowest_bid: depth.lowest_price(OrderSide::Buy)?,
-                highest_ask: depth.highest_price(OrderSide::Sell)?,
+                best_bid: depth
+                    .highest_price(OrderSide::Buy)
+                    .ok_or("observed book missing a side")?,
+                best_ask: depth
+                    .lowest_price(OrderSide::Sell)
+                    .ok_or("observed book missing a side")?,
+                lowest_bid: depth
+                    .lowest_price(OrderSide::Buy)
+                    .ok_or("observed book missing a side")?,
+                highest_ask: depth
+                    .highest_price(OrderSide::Sell)
+                    .ok_or("observed book missing a side")?,
             };
             if evidence.best_bid >= evidence.best_ask {
-                return None;
+                return Err("locked or crossed observed book");
             }
             let delta = self
                 .book
                 .as_ref()
                 .and_then(|b| depth.changes_since(&b.snapshot));
             let updates = if let Some(delta) = delta {
-                if delta
-                    .iter()
-                    .any(|&(_, p, q)| p <= Price::ZERO || q < Quantity::ZERO)
-                {
-                    return None;
+                for &(_, price, quantity) in delta {
+                    if price <= Price::ZERO {
+                        return Err("nonpositive price in observed book");
+                    }
+                    if quantity < Quantity::ZERO {
+                        return Err("invalid quantity in observed book");
+                    }
                 }
                 std::borrow::Cow::Borrowed(delta)
             } else {
                 let mut updates = BTreeMap::new();
                 for side in [OrderSide::Buy, OrderSide::Sell] {
                     for (&p, &q) in depth.levels(side) {
-                        if p <= Price::ZERO || q <= Quantity::ZERO {
-                            return None;
+                        if p <= Price::ZERO {
+                            return Err("nonpositive price in observed book");
+                        }
+                        if q <= Quantity::ZERO {
+                            return Err("invalid quantity in observed book");
                         }
                         updates.insert((side, p), q);
                     }
@@ -204,13 +236,22 @@ impl QueueModel {
                         .collect::<Vec<_>>(),
                 )
             };
-            Some((evidence, updates))
+            Ok((evidence, updates))
         })();
-        let Some((evidence, updates)) = parsed else {
-            self.book = None;
-            self.issue("incomplete or invalid observed book (requires exact 8-decimal units)");
-            return;
+        let (evidence, updates) = match parsed {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                self.invalidate_book(reason);
+                return Some(reason);
+            }
         };
+        if self.invalid_book.is_some() && self.order_levels.is_empty() {
+            // FIFOの根拠が途切れた外部数量は、新しい完全板から初期化する。
+            self.levels.clear();
+            self.empty_levels.clear();
+            self.displayed_levels.clear();
+        }
+        self.clear_book_issue();
         for &(side, price, quantity) in updates.iter() {
             let key = (side, price);
             let displayed = quantity.units();
@@ -261,6 +302,7 @@ impl QueueModel {
         book.evidence = evidence;
         book.snapshot = depth.clone();
         self.book = Some(book);
+        None
     }
     pub fn admission(
         &self,

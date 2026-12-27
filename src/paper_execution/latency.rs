@@ -49,6 +49,7 @@ enum Internal {
     Place {
         id: u64,
         order: DesiredLimitOrder,
+        requested_without_book: bool,
         response_at: i64,
         reply: Reply<PlacedOrder>,
     },
@@ -1000,6 +1001,7 @@ impl PaperTradingVenue {
                 event,
                 received_at_ms,
                 s.user_events_enabled,
+                !s.operations.is_empty() || s.pending_notification_count() > 0,
                 |engine, boundary| {
                     before = engine
                         .has_due_settlement(boundary)
@@ -1053,13 +1055,18 @@ fn process_events(
                 Internal::Place {
                     id,
                     order,
+                    requested_without_book,
                     response_at,
                     reply,
                 } => {
-                    let (result, user_events) = match e
-                        .place_order_with_user_events(order, s.user_events_enabled)
-                        .map_err(TradingVenueError::Paper)
-                    {
+                    let placement = if requested_without_book {
+                        Err(PaperExecutionError::ExecutionModelUnavailable(
+                            PaperModelUnavailable::MissingBook,
+                        ))
+                    } else {
+                        e.place_order_with_user_events(order, s.user_events_enabled)
+                    };
+                    let (result, user_events) = match placement.map_err(TradingVenueError::Paper) {
                         Ok((placed, events)) => (Ok(placed), events),
                         Err(err) => (Err(err), Vec::new()),
                     };
@@ -1225,6 +1232,8 @@ fn enqueue_place(
         Internal::Place {
             id,
             order,
+            // 復旧後に受付期限が来ても、板の無効中に出した注文は拒否する。
+            requested_without_book: e.queue_model.invalid_book.is_some(),
             response_at: response,
             reply,
         },
