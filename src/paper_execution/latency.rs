@@ -1000,6 +1000,7 @@ impl PaperTradingVenue {
                 event,
                 received_at_ms,
                 s.user_events_enabled,
+                !s.operations.is_empty() || s.pending_notification_count() > 0,
                 |engine, boundary| {
                     before = engine
                         .has_due_settlement(boundary)
@@ -1203,6 +1204,16 @@ fn enqueue_place(
     order: DesiredLimitOrder,
     reply: Reply<PlacedOrder>,
 ) -> Result<(), TradingVenueError> {
+    if !e.settlement_issues.is_empty() {
+        return Err(TradingVenueError::Paper(
+            PaperExecutionError::InvalidTradeStream,
+        ));
+    }
+    if e.queue_model.invalid_book.is_some() {
+        return Err(TradingVenueError::Paper(
+            PaperExecutionError::ExecutionModelUnavailable(PaperModelUnavailable::MissingBook),
+        ));
+    }
     let (now, entry, response) = request_times(e, s.latency.placement)?;
     let id = s
         .operation

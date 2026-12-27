@@ -211,6 +211,7 @@ impl Ord for MarketEntry {
 
 #[derive(Clone)]
 struct Delivery<C> {
+    received_at_ms: i64,
     source_span: tracing::Span,
     id: Option<InputId>,
     event: BotEvent<C>,
@@ -284,6 +285,9 @@ pub struct SimulationDriver<C> {
     sequence: u64,
     market_sequence: u64,
     last_receipt_ms: Option<i64>,
+    realtime_paper: bool,
+    // 時計ずれで配送を遅らせても、後続入力が追い越さないようにする。
+    delivery_floor_ms: i64,
     markets: BinaryHeap<Reverse<MarketEntry>>,
     // sequence()が受信時刻の逆行を拒否するため、配送は末尾追加・先頭取り出しでよい。
     deliveries: VecDeque<((i64, u64), Delivery<C>)>,
@@ -366,6 +370,8 @@ impl<C: Send + 'static> SimulationDriver<C> {
             sequence: 0,
             market_sequence: 0,
             last_receipt_ms: None,
+            realtime_paper: false,
+            delivery_floor_ms: i64::MIN,
             markets: BinaryHeap::new(),
             deliveries: VecDeque::new(),
             strategy_books: BTreeMap::new(),
@@ -380,6 +386,17 @@ impl<C: Send + 'static> SimulationDriver<C> {
             },
         })
     }
+    /// リアルタイム paper では、最大100msの正方向の時計ずれを許容する。
+    /// 発生時刻は維持し、戦略への配信を発生時刻まで遅らせる。
+    pub(crate) fn new_realtime_paper(
+        config: SimulationConfig,
+        time_model: PaperTimeModel,
+    ) -> Result<Self, PaperExecutionError> {
+        let mut driver = Self::new(config, time_model)?;
+        driver.realtime_paper = true;
+        Ok(driver)
+    }
+
     pub fn report(&self) -> SimulationReport {
         SimulationReport {
             pending_market_events: self.markets.len(),
@@ -422,10 +439,16 @@ impl<C: Send + 'static> SimulationDriver<C> {
             .time_model
             .exchange_to_local_ms(exchange)
             .map_err(|e| format!("{e:?}"))?;
-        if at > received {
-            return Err("market occurrence is after receipt; check clock offset".into());
+        let future_ms = i128::from(at) - i128::from(received);
+        if future_ms > 0 && (!self.realtime_paper || future_ms > 100) {
+            let PaperTimeModel::FixedOffset {
+                exchange_minus_local_ms,
+            } = self.time_model;
+            return Err(format!(
+                "market occurrence is after receipt; check clock offset (exchange_at_ms={exchange}, received_at_ms={received}, exchange_minus_local_ms={exchange_minus_local_ms}, future_ms={future_ms})"
+            ));
         }
-        if received.checked_sub(at).ok_or("market delay overflow")? > self.config.lookahead_ms {
+        if -future_ms > i128::from(self.config.lookahead_ms) {
             return Err("market exceeded simulation lookahead".into());
         }
         if self.report.evaluated_through_ms.is_some_and(|t| at <= t) {
@@ -435,6 +458,9 @@ impl<C: Send + 'static> SimulationDriver<C> {
             .market_sequence
             .checked_add(1)
             .ok_or("market sequence overflow")?;
+        if future_ms > 0 {
+            self.delivery_floor_ms = self.delivery_floor_ms.max(at);
+        }
         self.markets.push(Reverse(MarketEntry {
             key: (at, order, self.market_sequence),
             event: InternalMarket {
@@ -554,8 +580,9 @@ impl<C: Send + 'static> SimulationDriver<C> {
         }
         if let Some(event) = event {
             self.deliveries.push_back((
-                (received, seq),
+                (received.max(self.delivery_floor_ms), seq),
                 Delivery {
+                    received_at_ms: received,
                     source_span: tracing::Span::current(),
                     id,
                     event: BotEvent::Market(event),
@@ -636,8 +663,9 @@ impl<C: Send + 'static> SimulationDriver<C> {
             }
         }
         self.deliveries.push_back((
-            (received, seq),
+            (received.max(self.delivery_floor_ms), seq),
             Delivery {
+                received_at_ms: received,
                 source_span: tracing::Span::current(),
                 id,
                 event,
@@ -744,10 +772,7 @@ impl<C: Send + 'static> SimulationDriver<C> {
                 let market_id = runner.recorder().map(|recorder| {
                     if self
                         .deliveries
-                        .binary_search_by_key(
-                            &(entry.received_at_ms, entry.input_sequence),
-                            |(key, _)| *key,
-                        )
+                        .binary_search_by_key(&entry.input_sequence, |(key, _)| key.1)
                         .is_ok()
                     {
                         *self
@@ -797,7 +822,13 @@ impl<C: Send + 'static> SimulationDriver<C> {
                     None
                 };
                 entry.source_span.in_scope(|| {
-                    runner.enqueue_simulation_delivery(time, entry.id, market_id, entry.event, true)
+                    runner.enqueue_simulation_delivery(
+                        entry.received_at_ms,
+                        entry.id,
+                        market_id,
+                        entry.event,
+                        true,
+                    )
                 })?;
             }
             // process_next_internalは予約イベントも処理する。市場・口座処理は上で完了済み。
@@ -830,6 +861,75 @@ mod queue_tests {
                 input: MarketInput::Compiled(Ok(None)),
             },
         }
+    }
+
+    fn depth_at(exchange_ms: i64) -> BotEvent<()> {
+        BotEvent::Market(MarketEvent::DepthUpdated {
+            pair: "btc_jpy".into(),
+            depth: crate::market_event::MarketDepthSnapshot::new(
+                [(101.into(), 1.into())].into(),
+                [(100.into(), 1.into())].into(),
+                exchange_ms,
+            ),
+        })
+    }
+
+    #[test]
+    fn realtime_future_event_preserves_occurrence_receipt_and_delivery_order() {
+        let config = SimulationConfig { lookahead_ms: 10 };
+        let offset = PaperTimeModel::FixedOffset {
+            exchange_minus_local_ms: 25,
+        };
+        let mut driver = SimulationDriver::new_realtime_paper(config, offset).unwrap();
+        driver.admit_event(1000, None, depth_at(1125)).unwrap();
+        driver
+            .admit_event(1001, None, BotEvent::Custom(()))
+            .unwrap();
+        let Reverse(market) = driver.markets.peek().unwrap();
+        assert_eq!(market.key.0, 1100);
+        assert_eq!(market.event.exchange_at_ms, 1125);
+        assert_eq!(market.event.received_at_ms, 1000);
+        assert_eq!(driver.deliveries[0].0, (1100, 1));
+        assert_eq!(driver.deliveries[0].1.received_at_ms, 1000);
+        assert_eq!(driver.deliveries[1].0, (1100, 2));
+        assert_eq!(driver.deliveries[1].1.received_at_ms, 1001);
+        assert!(driver.report().issues.is_empty());
+
+        let error = driver.admit_event(1002, None, depth_at(1128)).unwrap_err();
+        for part in [
+            "exchange_at_ms=1128",
+            "received_at_ms=1002",
+            "exchange_minus_local_ms=25",
+            "future_ms=101",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(driver.report().issues, [error]);
+        assert_eq!(driver.markets.len(), 1);
+        assert_eq!(driver.deliveries.len(), 2);
+    }
+
+    #[test]
+    fn clock_skew_tolerance_keeps_lookahead_and_sealed_boundary() {
+        let config = SimulationConfig { lookahead_ms: 10 };
+        let mut replay = SimulationDriver::new(config, PaperTimeModel::default()).unwrap();
+        assert!(
+            replay
+                .admit_event(100, None, depth_at(101))
+                .unwrap_err()
+                .contains("future_ms=1")
+        );
+        let mut realtime =
+            SimulationDriver::new_realtime_paper(config, PaperTimeModel::default()).unwrap();
+        assert_eq!(
+            realtime.admit_event(100, None, depth_at(89)).unwrap_err(),
+            "market exceeded simulation lookahead"
+        );
+        realtime.report.evaluated_through_ms = Some(101);
+        assert_eq!(
+            realtime.admit_event(100, None, depth_at(101)).unwrap_err(),
+            "unknown market event arrived behind simulation boundary"
+        );
     }
 
     #[test]

@@ -600,6 +600,9 @@ impl<W: std::io::Write> std::io::Write for MonitoredWriter<W> {
 
 /// Match only known internal failures; arbitrary strategy error text is never emitted.
 pub(crate) fn simulation_reason(reason: &str) -> &'static str {
+    if reason.starts_with("market occurrence is after receipt; check clock offset") {
+        return "clock_offset";
+    }
     match reason {
         "input_buffer_full" => "input_buffer_full",
         "malformed_input" => "malformed_input",
@@ -611,7 +614,6 @@ pub(crate) fn simulation_reason(reason: &str) -> &'static str {
         "public websocket transaction loss" => "public_websocket_transaction_loss",
         "received time reversed" => "received_time_reversed",
         "simulation limit reversed" => "simulation_time_reversed",
-        "market occurrence is after receipt; check clock offset" => "clock_offset",
         "market exceeded simulation lookahead" => "lookahead_exceeded",
         "unknown market event arrived behind simulation boundary" => "late_market_event",
         "simulation interrupted" => "interrupted",
