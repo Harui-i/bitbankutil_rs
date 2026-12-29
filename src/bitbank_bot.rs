@@ -757,7 +757,17 @@ async fn run_bitbank_private_feed<E>(
         }
 
         loop {
-            match stream.next_update().await {
+            let update = stream
+                .next_update(async |reason| {
+                    event_tx
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::Disconnected { reason },
+                        )))
+                        .await
+                        .is_ok()
+                })
+                .await;
+            match update {
                 Ok(PrivateStreamUpdate::Recovered { reason }) => {
                     tracing::info!(
                         event = "private_stream_state",
@@ -1890,6 +1900,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint =
             reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (allow_auth_error, before_auth_error) = std::sync::mpsc::channel();
+        let (allow_recovery, before_recovery) = std::sync::mpsc::channel();
         let pubnub_server = std::thread::spawn(move || {
             let empty = r#"{"t":{"t":"100","r":1},"m":[]}"#;
             let first_batch = r#"{
@@ -1914,7 +1926,7 @@ mod tests {
                 (200, empty),
                 (200, second_batch),
             ];
-            for (status, body) in responses {
+            for (index, (status, body)) in responses.into_iter().enumerate() {
                 let (socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1924,6 +1936,15 @@ mod tests {
                     if line.unwrap().is_empty() {
                         break;
                     }
+                }
+                match index {
+                    2 => before_auth_error
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap(),
+                    3 => before_recovery
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap(),
+                    _ => {}
                 }
                 write!(
                     reader.get_mut(),
@@ -1951,12 +1972,54 @@ mod tests {
 
         let mut received = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
+            while received.len() < 4 {
+                received.push(rx.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+
+        let state = runtime.account_state();
+        let snapshot = crate::trading_venue::AccountSnapshot {
+            open_orders: Vec::new(),
+            balances: Vec::new(),
+            query: None,
+        };
+        state.apply_snapshot("btc_jpy", &snapshot, None);
+        assert_eq!(
+            state.synced_account_snapshot("btc_jpy"),
+            (true, Some(snapshot.clone()))
+        );
+        allow_auth_error.send(()).unwrap();
+
+        let disconnected = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disconnected,
+            UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                reason: UserStreamResyncReason::AuthFailed,
+            })
+        );
+        assert_eq!(state.synced_account_snapshot("btc_jpy"), (false, None));
+        state.apply_snapshot("btc_jpy", &snapshot, None);
+        assert_eq!(state.synced_account_snapshot("btc_jpy"), (false, None));
+        allow_recovery.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
             while received.len() < 6 {
                 received.push(rx.recv().await.unwrap());
             }
         })
         .await
         .unwrap();
+        assert_eq!(state.synced_account_snapshot("btc_jpy"), (true, None));
+        state.apply_snapshot("btc_jpy", &snapshot, None);
+        assert_eq!(
+            state.synced_account_snapshot("btc_jpy"),
+            (true, Some(snapshot))
+        );
 
         runtime.shutdown().await.unwrap();
         auth_server.join().unwrap();
@@ -2119,6 +2182,7 @@ mod tests {
             }"#;
             let expected = [
                 ("token-1", "0", None, 200, empty),
+                ("token-1", "100", Some("1"), 503, ""),
                 ("token-1", "100", Some("1"), 403, ""),
                 // 同一チャンネルで復旧するためカーソル（tt=100, tr=1）を維持したまま再購読する。
                 ("token-2", "100", Some("1"), 200, recovered_batch),
@@ -2167,7 +2231,7 @@ mod tests {
 
         let mut received = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while received.len() < 3 {
+            while received.len() < 4 {
                 received.push(rx.recv().await.unwrap());
             }
         })
@@ -2184,12 +2248,18 @@ mod tests {
         );
         assert_eq!(
             received[1],
+            UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                reason: UserStreamResyncReason::TransportError
+            })
+        );
+        assert_eq!(
+            received[2],
             UserEvent::StreamStatus(UserStreamStatus::Reconnected {
                 reason: UserStreamResyncReason::TransportError
             })
         );
         assert!(matches!(
-            &received[2],
+            &received[3],
             UserEvent::BalanceUpdated(balances) if balances[0].asset == "btc" && balances[0].free_amount == literal("1.5")
         ));
         let events = capture.events();
