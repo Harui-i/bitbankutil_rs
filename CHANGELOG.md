@@ -1,5 +1,23 @@
 # 変更履歴
 
+## 0.13.0
+
+### 互換性に影響する変更
+
+- `TradingVenue::cancel_orders` と `PaperExecutionEngine::cancel_orders` が `CancelOrdersResult` を返すようになりました。独自の `TradingVenue` 実装では戻り値の型を更新し、取消結果を `orders` に格納してください。live では取引所が報告したステータス、paper では受け付けた取消の確定待ちを返します。
+- `BitbankPrivateApiClient::post_cancel_orders` のエラー型が `CancelOrdersError` になりました。エラーを処理する呼び出し側は `InvalidCount` と `Bitbank` に対応してください。注文 ID が 1〜30 件の範囲外の場合は、リクエストを送らずエラーを返します。
+
+### 追加
+
+- `BitbankBotBuilder::with_auto_account_sync_pairs()` で、自動口座同期の対象を公開 WebSocket の購読ペアと独立して指定できます。公開購読が空でも指定したペアを同期できます。
+
+### 修正
+
+- Private Stream の再試行前に口座キャッシュを無効化し、同期中に欠落の可能性が生じた場合は再同期を求めます。
+- 注文プランナーは一括取消を最大 30 件ずつに分け、新規注文は一度だけ送信します。
+- paper trading は不完全な板や不正な板を無効化し、新規注文を拒否します。既存注文などの約定判定に必要な板情報が失われた場合は、約定確定も停止します。
+- リアルタイムの paper trading は、換算後の取引所時刻が受信時刻より最大 100 ms 先の入力を受け付けます。元の時刻と配送順を保ち、発生時刻まで戦略への配送を待ちます。バックテストでは受信時刻を超える入力を拒否します。
+
 ## 0.12.0
 
 ### 追加
