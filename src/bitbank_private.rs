@@ -21,7 +21,10 @@ pub(crate) mod http_tests;
 #[cfg_attr(feature = "strict-validation", serde(deny_unknown_fields))]
 struct EmptyDepositResponse {}
 
-/// 一括取消に指定できる注文は1〜30件。
+/// 1回の一括取消に指定できる注文の上限。
+pub const MAX_CANCEL_ORDERS: usize = 30;
+
+/// 一括取消で許容範囲外の件数が指定された。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct InvalidCancelOrderCount {
     pub count: usize,
@@ -29,7 +32,7 @@ pub struct InvalidCancelOrderCount {
 
 impl InvalidCancelOrderCount {
     pub(crate) fn validate(count: usize) -> Result<(), Self> {
-        if (1..=30).contains(&count) {
+        if (1..=MAX_CANCEL_ORDERS).contains(&count) {
             Ok(())
         } else {
             tracing::warn!(

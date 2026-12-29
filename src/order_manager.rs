@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use tracing::Instrument;
 
 use crate::{
+    bitbank_private::MAX_CANCEL_ORDERS,
     execution_recording::{current_context, scope},
     order_domain::{DesiredLimitOrder, OpenOrder, OrderId, OrderSide},
     trading_venue::{PlacedOrder, PlacementRequest, TradingVenue, TradingVenueError},
@@ -171,7 +172,7 @@ pub async fn place_wanna_orders(
     );
 
     if !cancels.is_empty() {
-        let cancel_order_response_result = planned_cancel(&venue, &pair, cancels).await;
+        let cancel_order_response_result = execute_cancellations(&venue, &pair, &cancels).await;
 
         if cancel_order_response_result.is_err() {
             tracing::warn!(
@@ -259,7 +260,9 @@ pub async fn place_wanna_orders_concurrent(
         let pair2 = pair.clone();
 
         first_js.spawn(scope(current_context(), async move {
-            FirstJoinSetResponse::CancelResponse(planned_cancel(&venue2, &pair2, cancels).await)
+            FirstJoinSetResponse::CancelResponse(
+                execute_cancellations(&venue2, &pair2, &cancels).await,
+            )
         }));
     }
 
@@ -329,6 +332,17 @@ async fn planned_place<V: TradingVenue>(
         report_result("place", &result);
     }
     result
+}
+
+async fn execute_cancellations<V: TradingVenue>(
+    venue: &V,
+    pair: &str,
+    ids: &[OrderId],
+) -> Result<(), TradingVenueError> {
+    for batch in ids.chunks(MAX_CANCEL_ORDERS) {
+        planned_cancel(venue, pair, batch.to_vec()).await?;
+    }
+    Ok(())
 }
 
 #[tracing::instrument(skip_all, fields(cancel_batch_id = crate::telemetry::next_id(), pair = %crate::telemetry::safe(pair)))]
@@ -486,6 +500,57 @@ mod tests {
 
     fn set_of(orders: Vec<DesiredLimitOrder>) -> BTreeSet<DesiredLimitOrder> {
         orders.into_iter().collect()
+    }
+
+    #[tokio::test]
+    async fn planners_split_large_cancellations_before_dependent_placements() {
+        let current_orders: Vec<_> = (1..=31)
+            .map(|id| {
+                open_order(
+                    id,
+                    "btc_jpy",
+                    OrderSide::Buy,
+                    literal("1"),
+                    literal("100"),
+                    None,
+                )
+            })
+            .collect();
+        let replacement = desired_order("btc_jpy", OrderSide::Buy, literal("1"), literal("101"));
+        let expected = vec![
+            VenueCall::Cancel {
+                pair: "btc_jpy".into(),
+                order_ids: (1..=30).map(OrderId).collect(),
+            },
+            VenueCall::Cancel {
+                pair: "btc_jpy".into(),
+                order_ids: vec![OrderId(31)],
+            },
+            VenueCall::Place(replacement.clone()),
+        ];
+
+        let venue = FakeTradingVenue::default();
+        place_wanna_orders(
+            set_of(vec![replacement.clone()]),
+            current_orders.clone(),
+            "btc_jpy".into(),
+            venue.clone(),
+        )
+        .await;
+        assert_eq!(venue.calls(), expected);
+
+        let venue = FakeTradingVenue::default();
+        place_wanna_orders_concurrent(
+            vec![replacement],
+            current_orders,
+            literal("0"),
+            literal("0"),
+            "btc_jpy".into(),
+            venue.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(venue.calls(), expected);
     }
 
     #[test]
