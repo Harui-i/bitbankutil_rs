@@ -27,6 +27,7 @@ pub(crate) fn category(error: &crate::trading_venue::TradingVenueError) -> &'sta
         Bitbank(_) => "bitbank",
         Parse(_) => "parse",
         Paper(_) => "paper",
+        InvalidCancelOrderCount(_) => "invalid_cancel_order_count",
         StatePoisoned => "state_poisoned",
         Unavailable => "unavailable",
     }

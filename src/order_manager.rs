@@ -347,7 +347,7 @@ async fn planned_cancel<V: TradingVenue>(
     } else {
         report_result("cancel", &result);
     }
-    result
+    result.map(|_| ())
 }
 
 fn report_result<T>(operation: &str, result: &Result<T, TradingVenueError>) {
@@ -444,14 +444,14 @@ mod tests {
             &'a self,
             pair: &'a str,
             order_ids: Vec<OrderId>,
-        ) -> TradingVenueFuture<'a, ()> {
+        ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(VenueCall::Cancel {
                     pair: pair.to_owned(),
                     order_ids,
                 });
 
-                Ok(())
+                Ok(crate::trading_venue::CancelOrdersResult::default())
             })
         }
     }

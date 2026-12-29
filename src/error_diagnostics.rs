@@ -383,6 +383,7 @@ pub(crate) fn venue(error: &TradingVenueError) -> (&'static str, Option<u64>, bo
         TradingVenueError::Bitbank(e) => return api(e),
         TradingVenueError::StatePoisoned => "state_poisoned",
         TradingVenueError::Unavailable => "unavailable",
+        TradingVenueError::InvalidCancelOrderCount(_) => "batch_size_out_of_range",
         TradingVenueError::Paper(e) => match e {
             P::Numeric(e) => numeric(e),
             P::PostOnlyWouldTakeLiquidity => "post_only_would_take_liquidity",

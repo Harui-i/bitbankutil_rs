@@ -114,8 +114,9 @@ impl Transport {
             path,
             "/user/withdrawal_account" | "/user/request_withdrawal" | "/user/withdrawal_history"
         );
-        // 応答を受信できなくても、出金申請が既に受理されている可能性がある。
-        let max_try = if withdrawal && method == Method::POST {
+        let new_order = method == Method::POST && path == "/user/spot/order";
+        // 応答を受信できなくても、新規注文や出金申請が受理されている可能性がある。
+        let max_try = if new_order || (withdrawal && method == Method::POST) {
             1
         } else {
             config.max_try
@@ -180,8 +181,8 @@ impl Transport {
                 });
             }
             let result = async {
-                if withdrawal {
-                    request_without_redirects(method.clone(), path, query.as_ref(), body.as_ref(), &observed).await
+                if withdrawal || new_order {
+                    request_without_redirects(method.clone(), path, query.as_ref(), body.as_ref(), &observed, new_order).await
                 } else {
                     self.http.request(method.clone(), path, query.as_ref(), body.as_ref(), &observed).await
                 }
@@ -294,21 +295,30 @@ impl Transport {
     }
 }
 
-// 出金先情報と認証情報をリダイレクト先へ転送しない。署名とレスポンス処理は共通のハンドラーを使う。
+// 出金先情報・認証情報の転送とリダイレクトによる注文の再送を防ぐ。
 async fn request_without_redirects<B, H: RequestHandler<B>>(
     method: Method,
     path: &str,
     query: Option<&Value>,
     body: Option<B>,
     handler: &H,
+    single_attempt: bool,
 ) -> Result<H::Successful, RequestError<H::BuildError, H::Unsuccessful>> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    let client = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+    static SINGLE_ATTEMPT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = if single_attempt {
+        &SINGLE_ATTEMPT_CLIENT
+    } else {
+        &CLIENT
+    };
+    let client = client.get_or_init(|| {
+        let mut builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("failed to build HTTP client")
+            .redirect(reqwest::redirect::Policy::none());
+        if single_attempt {
+            builder = builder.retry(reqwest::retry::never());
+        }
+        builder.build().expect("failed to build HTTP client")
     });
 
     let config = handler.request_config();

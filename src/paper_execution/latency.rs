@@ -58,7 +58,7 @@ enum Internal {
         pair: String,
         orders: Vec<OrderId>,
         response_at: i64,
-        reply: Reply<()>,
+        reply: Reply<CancelOrdersResult>,
     },
     PlaceResponse {
         id: u64,
@@ -67,8 +67,8 @@ enum Internal {
     },
     CancelResponse {
         id: u64,
-        result: Result<(), TradingVenueError>,
-        reply: Reply<()>,
+        result: Result<CancelOrdersResult, TradingVenueError>,
+        reply: Reply<CancelOrdersResult>,
     },
     Publish {
         id: u64,
@@ -692,7 +692,8 @@ impl PaperTradingVenue {
         &self,
         pair: String,
         orders: Vec<OrderId>,
-    ) -> Result<oneshot::Receiver<Result<(), TradingVenueError>>, TradingVenueError> {
+    ) -> Result<oneshot::Receiver<Result<CancelOrdersResult, TradingVenueError>>, TradingVenueError>
+    {
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self
@@ -935,7 +936,7 @@ impl TradingVenue for PaperTradingVenue {
         &'a self,
         pair: &'a str,
         orders: Vec<OrderId>,
-    ) -> TradingVenueFuture<'a, ()> {
+    ) -> TradingVenueFuture<'a, CancelOrdersResult> {
         Box::pin(async move {
             let recorder = self.recorder();
             if recorder.is_none() {
@@ -1104,8 +1105,7 @@ fn process_events(
                             },
                         ))
                     } else {
-                        e.cancel_orders(&pair, orders);
-                        Ok(())
+                        Ok(e.cancel_orders(&pair, orders))
                     };
                     record(e, "paper_operation_effective", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
@@ -1169,7 +1169,7 @@ enum Reply<T> {
 enum Completion {
     Query(u64, Result<query::Part, TradingVenueError>),
     Place(u64, Result<PlacedOrder, TradingVenueError>),
-    Cancel(u64, Result<(), TradingVenueError>),
+    Cancel(u64, Result<CancelOrdersResult, TradingVenueError>),
 }
 trait Complete {
     fn completion(id: u64, result: Result<Self, TradingVenueError>) -> Completion
@@ -1181,7 +1181,7 @@ impl Complete for PlacedOrder {
         Completion::Place(id, result)
     }
 }
-impl Complete for () {
+impl Complete for CancelOrdersResult {
     fn completion(id: u64, result: Result<Self, TradingVenueError>) -> Completion {
         Completion::Cancel(id, result)
     }
@@ -1245,8 +1245,10 @@ fn enqueue_cancel(
     e: &PaperExecutionEngine,
     pair: String,
     orders: Vec<OrderId>,
-    reply: Reply<()>,
+    reply: Reply<CancelOrdersResult>,
 ) -> Result<(), TradingVenueError> {
+    crate::bitbank_private::InvalidCancelOrderCount::validate(orders.len())
+        .map_err(TradingVenueError::InvalidCancelOrderCount)?;
     let (now, entry, response) = request_times(e, s.latency.cancellation)?;
     let id = s
         .operation

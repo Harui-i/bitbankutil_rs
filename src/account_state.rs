@@ -1321,7 +1321,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }
@@ -1402,7 +1402,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }

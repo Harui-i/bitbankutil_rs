@@ -1370,7 +1370,7 @@ mod tests {
             &'a self,
             pair: &'a str,
             ids: Vec<OrderId>,
-        ) -> TradingVenueFuture<'a, ()> {
+        ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
             NoTradingVenue.cancel_orders(pair, ids)
         }
         fn on_market_event(&self, event: &MarketEvent) -> Result<(), TradingVenueError> {
@@ -2448,7 +2448,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }
@@ -2630,7 +2630,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }
@@ -2748,7 +2748,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }
@@ -2829,7 +2829,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }
@@ -2927,7 +2927,7 @@ mod tests {
                 &'a self,
                 _pair: &'a str,
                 _order_ids: Vec<OrderId>,
-            ) -> TradingVenueFuture<'a, ()> {
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
                 Box::pin(async { Err(TradingVenueError::Unavailable) })
             }
         }

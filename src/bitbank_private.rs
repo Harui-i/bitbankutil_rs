@@ -21,6 +21,36 @@ pub(crate) mod http_tests;
 #[cfg_attr(feature = "strict-validation", serde(deny_unknown_fields))]
 struct EmptyDepositResponse {}
 
+/// 一括取消に指定できる注文は1〜30件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct InvalidCancelOrderCount {
+    pub count: usize,
+}
+
+impl InvalidCancelOrderCount {
+    pub(crate) fn validate(count: usize) -> Result<(), Self> {
+        if (1..=30).contains(&count) {
+            Ok(())
+        } else {
+            tracing::warn!(
+                event = "input_validation_failed",
+                field = "order_ids",
+                reason_code = "batch_size_out_of_range",
+                send_attempted = false,
+                action = "return_error",
+                count,
+            );
+            Err(Self { count })
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CancelOrdersError {
+    InvalidCount(InvalidCancelOrderCount),
+    Bitbank(Option<BitbankHandleError>),
+}
+
 fn assert_valid(condition: bool, field: &'static str, reason_code: &'static str) {
     if !condition {
         tracing::warn!(
@@ -297,7 +327,9 @@ impl BitbankPrivateApiClient {
         result
     }
 
-    // 新規注文を作成する。 https://github.com/bitbankinc/bitbank-api-docs/blob/master/rest-api.md#create-new-order
+    /// 新規注文を作成する。送信は最大1試行。
+    ///
+    /// [bitbank 公式仕様](https://github.com/bitbankinc/bitbank-api-docs/blob/master/rest-api.md#create-new-order)
     #[tracing::instrument(skip_all, fields(api_call_id = crate::telemetry::next_id(), venue_request_id = tracing::field::Empty, pair = %crate::telemetry::safe(pair)))]
     pub async fn post_order(
         &self,
@@ -489,19 +521,20 @@ impl BitbankPrivateApiClient {
         result
     }
 
-    // 複数の注文をキャンセルする。 https://github.com/bitbankinc/bitbank-api-docs/blob/master/rest-api.md#cancel-multiple-orders
+    /// 同じ通貨ペアの注文を1〜30件取り消す。
+    /// 件数が範囲外の場合はリクエストを送信せず `CancelOrdersError::InvalidCount` を返す。
+    /// 応答に含まれない注文 ID は未確認として扱う。
+    ///
+    /// [bitbank 公式仕様](https://github.com/bitbankinc/bitbank-api-docs/blob/master/rest-api.md#cancel-multiple-orders)
     #[tracing::instrument(skip_all, fields(api_call_id = crate::telemetry::next_id(), venue_request_id = tracing::field::Empty, pair = %crate::telemetry::safe(pair)))]
     pub async fn post_cancel_orders(
         &self,
         pair: &str,
         order_ids: Vec<u64>,
-    ) -> Result<BitbankCancelOrdersResponse, Option<BitbankHandleError>> {
+    ) -> Result<BitbankCancelOrdersResponse, CancelOrdersError> {
         let start_time = Instant::now();
-        assert_valid(
-            !order_ids.is_empty() && order_ids.len() <= 30_usize,
-            "order_ids",
-            "batch_size_out_of_range",
-        );
+        InvalidCancelOrderCount::validate(order_ids.len())
+            .map_err(CancelOrdersError::InvalidCount)?;
         tracing::info!(event = "order_api_started", operation = "cancel_batch", order_ids = ?order_ids);
 
         let request_started_at_ms = crate::execution_recording::timestamp_ms();
@@ -548,7 +581,7 @@ impl BitbankPrivateApiClient {
             }
             Err(error) => crate::telemetry::api_failure(error),
         }
-        result
+        result.map_err(CancelOrdersError::Bitbank)
     }
 
     /// 同じ通貨ペアの複数の注文を ID で照会する。
@@ -1352,7 +1385,15 @@ mod recording_tests {
             venue.cancel_orders("btc_jpy", vec![OrderId(72), OrderId(73)]),
         );
         assert_eq!(placed.unwrap().order_id, Some(OrderId(71)));
-        canceled.unwrap();
+        assert_eq!(
+            canceled.unwrap().orders,
+            vec![crate::trading_venue::CancelOrderResult {
+                order_id: OrderId(72),
+                status: crate::trading_venue::CancelOrderStatus::Reported(
+                    "CANCELED_UNFILLED".into()
+                ),
+            }],
+        );
         c.post_cancel_order("btc_jpy", 72).await.unwrap();
         c.get_order("btc_jpy", 71).await.unwrap();
         server.join().unwrap();
@@ -1415,6 +1456,62 @@ mod recording_tests {
                 }
                 _ => panic!(),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_cancel_batch_sizes_are_rejected_before_http() {
+        use crate::{order_domain::OrderId, trading_venue::TradingVenueError};
+        let (c, memory, _, server) = client(vec![], 3);
+        server.join().unwrap();
+        let venue = BitbankTradingVenue::new(c.clone());
+        for count in [0, 31] {
+            let invalid = InvalidCancelOrderCount { count };
+            assert!(matches!(
+                c.post_cancel_orders("btc_jpy", vec![72; count]).await,
+                Err(CancelOrdersError::InvalidCount(error)) if error == invalid
+            ));
+            assert!(matches!(
+                venue.cancel_orders("btc_jpy", vec![OrderId(72); count]).await,
+                Err(TradingVenueError::InvalidCancelOrderCount(error)) if error == invalid
+            ));
+        }
+        assert!(
+            !read_records(&memory.0.lock().unwrap()[..])
+                .unwrap()
+                .iter()
+                .any(|record| record.kind == "http_started")
+        );
+    }
+
+    #[tokio::test]
+    async fn new_order_is_sent_once_on_send_failure_or_redirect() {
+        for (reply, expected_stage) in [
+            (None, "send"),
+            (
+                Some((307, r#"{"success":0,"data":{"code":10000}}"#)),
+                "response",
+            ),
+        ] {
+            let (c, memory, _, server) = client(
+                vec![reply, Some((200, r#"{"success":1,"data":{"assets":[]}}"#))],
+                3,
+            );
+            assert!(
+                c.post_order("btc_jpy", "1", Some("100"), "buy", "limit", None, None)
+                    .await
+                    .is_err()
+            );
+            assert!(c.get_assets().await.is_ok());
+            server.join().unwrap();
+            let records = read_records(&memory.0.lock().unwrap()[..]).unwrap();
+            let attempts: Vec<_> = records
+                .iter()
+                .filter(|r| r.kind == "http_finished" && r.data["endpoint"] == "/user/spot/order")
+                .collect();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].data["stage"], expected_stage);
+            assert_eq!(attempts[0].data["will_retry"], false);
         }
     }
 

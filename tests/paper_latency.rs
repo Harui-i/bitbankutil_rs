@@ -341,13 +341,28 @@ async fn realtime_operations_progress_without_market_input_and_share_handles() {
     .order_id
     .unwrap();
     assert_eq!(shared.known_account_snapshot().open_orders.len(), 1);
-    tokio::time::timeout(
+    for count in [0, 31] {
+        assert!(matches!(
+            shared.cancel_orders("btc_jpy", vec![id; count]).await,
+            Err(bitbankutil_rs::trading_venue::TradingVenueError::InvalidCancelOrderCount(error))
+                if error.count == count
+        ));
+    }
+    assert_eq!(shared.known_account_snapshot().open_orders.len(), 1);
+    let canceled = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        shared.cancel_orders("btc_jpy", vec![id, id]),
+        shared.cancel_orders("btc_jpy", vec![id, id, OrderId(u64::MAX)]),
     )
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(
+        canceled.orders,
+        vec![bitbankutil_rs::trading_venue::CancelOrderResult {
+            order_id: id,
+            status: bitbankutil_rs::trading_venue::CancelOrderStatus::Pending,
+        }],
+    );
     assert!(venue.known_account_snapshot().open_orders.is_empty());
     assert_eq!(
         venue

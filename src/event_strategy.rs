@@ -6,7 +6,7 @@ use crate::{
     order_domain::{DesiredLimitOrder, OrderId},
     paper_execution::{OwnedPaperExecution, PaperSettlementStatus, PaperTimeModel},
     simulation::{ReplayRuntime, SimulationConfig},
-    trading_venue::{AccountSnapshot, PlacedOrder, TradingVenueError},
+    trading_venue::{AccountSnapshot, CancelOrdersResult, PlacedOrder, TradingVenueError},
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -26,7 +26,7 @@ pub struct Request {
 pub enum ResponseValue {
     Account(Result<AccountSnapshot, TradingVenueError>),
     Placed(Result<PlacedOrder, TradingVenueError>),
-    Cancelled(Result<(), TradingVenueError>),
+    Cancelled(Result<CancelOrdersResult, TradingVenueError>),
 }
 #[derive(Debug)]
 pub struct Response {
