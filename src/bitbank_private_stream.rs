@@ -11,6 +11,7 @@ pub use events::*;
 
 use crate::{
     bitbank_private::BitbankPrivateApiClient, bitbank_structs::BitbankChannelAndTokenResponse,
+    user_event::UserStreamResyncReason,
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
@@ -118,9 +119,7 @@ pub struct PrivateStreamSource {
 
 pub(crate) enum PrivateStreamUpdate {
     Event(BitbankPrivateEvent),
-    Recovered {
-        reason: crate::user_event::UserStreamResyncReason,
-    },
+    Recovered { reason: UserStreamResyncReason },
 }
 
 /// 1つの bitbank Private Stream の購読。
@@ -216,16 +215,19 @@ impl BitbankPrivateStream {
     /// 管理する場合は、必要に応じて REST API で最新の状態と照合する。
     pub async fn next_event(&mut self) -> Result<BitbankPrivateEvent, BitbankPrivateStreamError> {
         loop {
-            match self.next_update().await? {
+            match self.next_update(async |_| true).await? {
                 PrivateStreamUpdate::Event(event) => return Ok(event),
                 PrivateStreamUpdate::Recovered { .. } => continue,
             }
         }
     }
 
+    // 最初の一時障害で通知し、通知先が閉じていればリトライを終了する。
     pub(crate) async fn next_update(
         &mut self,
+        on_disconnect: impl AsyncFnOnce(UserStreamResyncReason) -> bool,
     ) -> Result<PrivateStreamUpdate, BitbankPrivateStreamError> {
+        let mut on_disconnect = Some(on_disconnect);
         let mut retry_delay = INITIAL_RETRY_DELAY;
         let mut refreshed = false;
         let mut had_transport_retry = false;
@@ -270,11 +272,11 @@ impl BitbankPrivateStream {
                     retry_delay = INITIAL_RETRY_DELAY;
                     refreshed = false;
                     let recovery_reason = if channel_changed {
-                        Some(crate::user_event::UserStreamResyncReason::ChannelChanged)
+                        Some(UserStreamResyncReason::ChannelChanged)
                     } else if had_transport_retry {
-                        Some(crate::user_event::UserStreamResyncReason::TransportError)
+                        Some(UserStreamResyncReason::TransportError)
                     } else if had_token_refresh {
-                        Some(crate::user_event::UserStreamResyncReason::TokenRefreshed)
+                        Some(UserStreamResyncReason::TokenRefreshed)
                     } else {
                         None
                     };
@@ -295,6 +297,11 @@ impl BitbankPrivateStream {
                         }
                     );
                     self.needs_token = true;
+                    if let Some(notify) = on_disconnect.take()
+                        && !notify(UserStreamResyncReason::AuthFailed).await
+                    {
+                        return Err(error);
+                    }
                     if refreshed {
                         return Err(error);
                     }
@@ -308,6 +315,11 @@ impl BitbankPrivateStream {
                         action = "retry_subscribe"
                     );
                     had_transport_retry = true;
+                    if let Some(notify) = on_disconnect.take()
+                        && !notify(UserStreamResyncReason::TransportError).await
+                    {
+                        return Err(error);
+                    }
                     tokio::time::sleep(retry_delay).await;
                     retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                 }

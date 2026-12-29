@@ -132,6 +132,13 @@ impl InFlightSync {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StreamConnection {
+    NotStarted,
+    Connected,
+    Disconnected(UserStreamResyncReason),
+}
+
 /// Private Stream（[`UserEvent`]）と REST [`AccountSnapshot`] から構築されるローカル状態キャッシュ。
 ///
 /// 純粋なデータ構造として単体利用でき、[`AccountStateHandle`] を介して
@@ -145,7 +152,7 @@ pub struct AccountState {
     recent_trades: VecDeque<UserTrade>,
     recent_trade_ids: HashSet<u64>,
     sync_state: AccountSyncState,
-    stream_connected: bool,
+    stream_connection: StreamConnection,
     synced_pairs: BTreeSet<String>,
     last_synced_at_ms: Option<i64>,
     last_event_at_ms: Option<i64>,
@@ -177,7 +184,7 @@ impl AccountState {
             recent_trades: VecDeque::new(),
             recent_trade_ids: HashSet::new(),
             sync_state: AccountSyncState::Unsynced,
-            stream_connected: false,
+            stream_connection: StreamConnection::NotStarted,
             synced_pairs: BTreeSet::new(),
             last_synced_at_ms: None,
             last_event_at_ms: None,
@@ -298,7 +305,7 @@ impl AccountState {
 
     /// ストリームが接続中かどうかを返す。
     pub fn stream_connected(&self) -> bool {
-        self.stream_connected
+        matches!(self.stream_connection, StreamConnection::Connected)
     }
 
     /// 最後にスナップショット同期した時刻（ミリ秒）。
@@ -344,6 +351,7 @@ impl AccountState {
     ///
     /// 指定ペアのオープン注文はスナップショットの内容で置換し、他ペアのオープン注文は維持する。
     /// 残高はスナップショットの全通貨で置換する。
+    /// ストリームの切断中は、適用後も要再同期状態を維持する。
     pub fn apply_snapshot(
         &mut self,
         pair: &str,
@@ -351,9 +359,17 @@ impl AccountState {
         synced_at_ms: Option<i64>,
     ) {
         self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
-        self.sync_state = AccountSyncState::Synced;
-        self.synced_pairs.insert(pair.to_owned());
+        self.mark_snapshot_applied(pair);
         self.bump_revision();
+    }
+
+    fn mark_snapshot_applied(&mut self, pair: &str) {
+        if let StreamConnection::Disconnected(reason) = self.stream_connection {
+            self.sync_state = AccountSyncState::NeedsResync { reason };
+        } else {
+            self.sync_state = AccountSyncState::Synced;
+            self.synced_pairs.insert(pair.to_owned());
+        }
     }
 
     /// 非同期スナップショット同期の開始を記録し、in-flight イベントのバッファリングを開始する。
@@ -369,7 +385,7 @@ impl AccountState {
     /// [`Self::begin_sync`] で開始したスナップショット同期を完了する。
     ///
     /// スナップショット適用後、同期中（in-flight）に届いたイベントを整合処理する：
-    /// - `Trade` / `StreamStatus` はそのまま適用する。
+    /// - `Trade` は再適用する。`StreamStatus` は受信時の状態を維持する。
     /// - 注文更新は、スナップショット上の既存注文の残数量を増やす巻き戻しを防ぎつつベストエフォート適用する。
     /// - 残高更新はスナップショット採取との前後判定ができないため、スナップショット残高を巻き戻さない。
     /// - 同期中に注文・残高の更新イベントが割り込んだ場合、スナップショットとの厳密な鮮度順序を
@@ -421,9 +437,9 @@ impl AccountState {
                         self.last_event_at_ms = Some(*ts);
                     }
                 }
-                UserEvent::Trade(_) | UserEvent::StreamStatus(_) => {
-                    self.apply_user_event_inner(event, *ts, false);
-                }
+                UserEvent::Trade(_) => self.apply_user_event_inner(event, *ts, false),
+                // 接続状態は受信時に反映済み。バッファ上限を超えた後の状態も維持する。
+                UserEvent::StreamStatus(_) => {}
             }
         }
 
@@ -434,8 +450,7 @@ impl AccountState {
             self.sync_state = AccountSyncState::Unsynced;
             self.synced_pairs.remove(pair);
         } else {
-            self.sync_state = AccountSyncState::Synced;
-            self.synced_pairs.insert(pair.to_owned());
+            self.mark_snapshot_applied(pair);
         }
         self.bump_revision();
     }
@@ -624,10 +639,10 @@ impl AccountState {
     fn apply_stream_status(&mut self, status: &UserStreamStatus) {
         match status {
             UserStreamStatus::Connected => {
-                self.stream_connected = true;
+                self.stream_connection = StreamConnection::Connected;
             }
             UserStreamStatus::Reconnected { reason } => {
-                self.stream_connected = true;
+                self.stream_connection = StreamConnection::Connected;
                 self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
                 self.synced_pairs.clear();
             }
@@ -636,7 +651,7 @@ impl AccountState {
                 self.synced_pairs.clear();
             }
             UserStreamStatus::Disconnected { reason } => {
-                self.stream_connected = false;
+                self.stream_connection = StreamConnection::Disconnected(*reason);
                 self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
                 self.synced_pairs.clear();
             }
@@ -802,6 +817,21 @@ impl AccountStateHandle {
 
     pub fn to_account_snapshot(&self, pair: &str) -> AccountSnapshot {
         self.read(|s| s.to_account_snapshot(pair))
+    }
+
+    /// 接続状態と、指定ペアの同期済みスナップショットを同じ読み取りロックで取得する。
+    ///
+    /// スナップショットがない場合、接続中なら再同期を試行できる。
+    /// 切断中は REST の取得結果を直接使うなどのフォールバックが必要になる。
+    pub fn synced_account_snapshot(&self, pair: &str) -> (bool, Option<AccountSnapshot>) {
+        self.read(|state| {
+            (
+                state.stream_connected(),
+                state
+                    .is_pair_synced(pair)
+                    .then(|| state.to_account_snapshot(pair)),
+            )
+        })
     }
 
     /// [`UserEvent`] をキャッシュへ適用する。
@@ -1127,6 +1157,7 @@ mod tests {
         );
         assert!(!state.is_pair_synced("btc_jpy"));
 
+        let started_before_disconnect = state.begin_sync();
         state.apply_user_event(
             &UserEvent::StreamStatus(UserStreamStatus::Disconnected {
                 reason: UserStreamResyncReason::StreamClosed,
@@ -1138,6 +1169,13 @@ mod tests {
             state.resync_reason(),
             Some(UserStreamResyncReason::StreamClosed)
         );
+
+        state.finish_sync(started_before_disconnect, "btc_jpy", &btc_snap, Some(60));
+        assert!(!state.is_pair_synced("btc_jpy"));
+
+        let started_while_disconnected = state.begin_sync();
+        state.finish_sync(started_while_disconnected, "btc_jpy", &btc_snap, Some(70));
+        assert!(!state.is_pair_synced("btc_jpy"));
     }
 
     #[test]
