@@ -1014,6 +1014,7 @@ where
     user_events: bool,
     account_state_config: crate::account_state::AccountStateConfig,
     auto_account_sync: bool,
+    auto_account_sync_pairs: Option<Vec<String>>,
     venue: V,
 }
 
@@ -1035,6 +1036,7 @@ where
             user_events: false,
             account_state_config: Default::default(),
             auto_account_sync: false,
+            auto_account_sync_pairs: None,
             venue,
         }
     }
@@ -1060,8 +1062,18 @@ where
 
     /// 起動時および Private Stream の接続・再接続・イベント欠落時に、
     /// 購読ペアの `account_snapshot` を自動取得して [`crate::account_state::AccountState`] を同期する。
+    /// [`Self::with_auto_account_sync_pairs`] で対象を明示した場合は、そちらを優先する。
     pub fn with_auto_account_sync(mut self) -> Self {
         self.auto_account_sync = true;
+        self
+    }
+
+    /// 自動口座同期を有効にし、公開 WebSocket の購読とは独立して同期対象ペアを指定する。
+    ///
+    /// 指定したペアを起動時および Private Stream の接続・再接続・イベント欠落時に同期する。
+    /// 空のリストを指定すると自動同期は行われない。
+    pub fn with_auto_account_sync_pairs(mut self, pairs: Vec<String>) -> Self {
+        self.auto_account_sync_pairs = Some(pairs);
         self
     }
 
@@ -1153,10 +1165,10 @@ where
         }
         let (raw_tx, raw_rx) = mpsc::channel(self.buffer_size);
         let input_failed = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let auto_sync_pairs = if self.auto_account_sync {
-            self.pairs.clone()
-        } else {
-            Vec::new()
+        let auto_sync_pairs = match self.auto_account_sync_pairs {
+            Some(pairs) => pairs,
+            None if self.auto_account_sync => self.pairs.clone(),
+            None => Vec::new(),
         };
         let actor = if simulation {
             spawn_simulation_actor(
@@ -2404,6 +2416,118 @@ mod tests {
             cached.recent_closed_orders()[0].status,
             OrderStatus::FullyFilled
         );
+    }
+
+    #[tokio::test]
+    async fn builder_syncs_explicit_pairs_without_public_subscriptions() {
+        use crate::order_domain::BalanceSnapshot;
+        use crate::user_event::{UserStreamResyncReason, UserStreamStatus};
+        use std::time::Duration;
+
+        #[derive(Clone)]
+        struct SyncVenue(
+            mpsc::UnboundedSender<(String, oneshot::Sender<crate::book_units::Amount>)>,
+        );
+
+        impl TradingVenue for SyncVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                Box::pin(async move {
+                    let (complete, wait) = oneshot::channel();
+                    self.0.send((pair.to_owned(), complete)).unwrap();
+                    let amount = wait.await.unwrap();
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: amount,
+                            locked_amount: literal("0"),
+                            onhand_amount: amount,
+                        }],
+                        query: None,
+                    })
+                })
+            }
+
+            fn place_order(
+                &self,
+                request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                NoTradingVenue.place_order(request)
+            }
+
+            fn cancel_orders<'a>(
+                &'a self,
+                pair: &'a str,
+                order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                NoTradingVenue.cancel_orders(pair, order_ids)
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<SyncVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<()>,
+                _: &BotContext<(), SyncVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let (requested, mut requests) = mpsc::unbounded_channel();
+        let runtime = BitbankBotBuilder::new(Noop, SyncVenue(requested))
+            .with_auto_account_sync_pairs(vec!["btc_jpy".into()])
+            .spawn();
+        assert!(runtime.feed_handles.is_empty());
+        let sender = runtime.event_sender();
+        let account_state = runtime.account_state();
+        let reason = UserStreamResyncReason::TransportError;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for (amount, status) in [
+                (literal("1"), None),
+                (literal("2"), Some(UserStreamStatus::Connected)),
+                (literal("3"), Some(UserStreamStatus::Reconnected { reason })),
+            ] {
+                if matches!(status, Some(UserStreamStatus::Reconnected { .. })) {
+                    sender
+                        .send(BotEvent::User(UserEvent::StreamStatus(
+                            UserStreamStatus::Disconnected { reason },
+                        )))
+                        .await
+                        .unwrap();
+                    assert!(!account_state.is_pair_synced("btc_jpy"));
+                }
+                let needs_sync = !matches!(status, Some(UserStreamStatus::Connected));
+                if let Some(status) = status {
+                    sender
+                        .send(BotEvent::User(UserEvent::StreamStatus(status)))
+                        .await
+                        .unwrap();
+                }
+                let (pair, complete) = requests.recv().await.unwrap();
+                assert_eq!(pair, "btc_jpy");
+                if needs_sync {
+                    assert!(!account_state.is_pair_synced(&pair));
+                }
+                complete.send(amount).unwrap();
+                while account_state.balance("jpy").map(|b| b.free_amount) != Some(amount) {
+                    tokio::task::yield_now().await;
+                }
+                assert!(account_state.is_pair_synced(&pair));
+            }
+        })
+        .await
+        .unwrap();
+        runtime.shutdown().await.unwrap();
+        assert!(requests.try_recv().is_err());
     }
 
     #[tokio::test]
