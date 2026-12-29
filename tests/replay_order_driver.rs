@@ -97,8 +97,12 @@ impl TradingVenue for Venue {
             }
         }))
     }
-    fn cancel_orders<'a>(&'a self, _: &'a str, _: Vec<OrderId>) -> TradingVenueFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn cancel_orders<'a>(
+        &'a self,
+        _: &'a str,
+        _: Vec<OrderId>,
+    ) -> TradingVenueFuture<'a, bitbankutil_rs::trading_venue::CancelOrdersResult> {
+        Box::pin(async { Ok(bitbankutil_rs::trading_venue::CancelOrdersResult::default()) })
     }
 }
 type Seen = Arc<Mutex<Vec<(u8, i64)>>>;

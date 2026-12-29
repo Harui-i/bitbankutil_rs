@@ -385,7 +385,7 @@ async fn empty_input_and_application_failure() {
             &'a self,
             pair: &'a str,
             ids: Vec<OrderId>,
-        ) -> TradingVenueFuture<'a, ()> {
+        ) -> TradingVenueFuture<'a, bitbankutil_rs::trading_venue::CancelOrdersResult> {
             NoTradingVenue.cancel_orders(pair, ids)
         }
         fn on_market_event(&self, _: &MarketEvent) -> Result<(), TradingVenueError> {

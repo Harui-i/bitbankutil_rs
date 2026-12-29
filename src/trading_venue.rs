@@ -1,7 +1,7 @@
 use std::{future::Future, pin::Pin};
 
 use crate::{
-    bitbank_private::BitbankPrivateApiClient,
+    bitbank_private::{BitbankPrivateApiClient, CancelOrdersError, InvalidCancelOrderCount},
     bitbank_structs::{BitbankActiveOrdersResponse, BitbankAssetsData},
     market_event::MarketEvent,
     order_domain::{
@@ -20,6 +20,7 @@ pub enum TradingVenueError {
     Bitbank(Option<crypto_botters::bitbank::BitbankHandleError>),
     Parse(ParseOrderError),
     Paper(PaperExecutionError),
+    InvalidCancelOrderCount(InvalidCancelOrderCount),
     StatePoisoned,
     Unavailable,
 }
@@ -66,6 +67,26 @@ impl From<DesiredLimitOrder> for PlacementRequest {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlacedOrder {
     pub order_id: Option<OrderId>,
+}
+
+/// 一括取消で確認できた注文別の結果。応答にない注文 ID は未確認。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CancelOrdersResult {
+    pub orders: Vec<CancelOrderResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CancelOrderResult {
+    pub order_id: OrderId,
+    pub status: CancelOrderStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CancelOrderStatus {
+    /// bitbank が返したステータス文字列。
+    Reported(String),
+    /// paper venue が受け付けた取消。watermark での確定待ち。
+    Pending,
 }
 
 /// 注文操作と口座取得の共通インターフェース。
@@ -157,11 +178,14 @@ pub trait TradingVenue: Clone + Send + Sync + 'static {
 
     fn place_order(&self, request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder>;
 
+    /// 1〜30件の取消を要求し、確認できた注文別のステータスを返す。
+    /// 件数が範囲外なら `InvalidCancelOrderCount` を返す。分割は呼び出し側で行う。
+    /// 結果に含まれない注文 ID の取消状態は未確認。
     fn cancel_orders<'a>(
         &'a self,
         pair: &'a str,
         order_ids: Vec<OrderId>,
-    ) -> TradingVenueFuture<'a, ()>;
+    ) -> TradingVenueFuture<'a, CancelOrdersResult>;
 
     /// 内部市場への適用。元のローカル受信時刻は診断用に保持する。
     fn on_simulation_market(
@@ -207,7 +231,7 @@ impl TradingVenue for NoTradingVenue {
         &'a self,
         _pair: &'a str,
         _order_ids: Vec<OrderId>,
-    ) -> TradingVenueFuture<'a, ()> {
+    ) -> TradingVenueFuture<'a, CancelOrdersResult> {
         Box::pin(async { Err(TradingVenueError::Unavailable) })
     }
 }
@@ -372,20 +396,40 @@ impl TradingVenue for BitbankTradingVenue {
         &'a self,
         pair: &'a str,
         order_ids: Vec<OrderId>,
-    ) -> TradingVenueFuture<'a, ()> {
+    ) -> TradingVenueFuture<'a, CancelOrdersResult> {
         Box::pin(crate::execution_recording::operation(
             self.recorder.as_ref(),
             "cancel_orders",
             serde_json::json!({"pair":pair,"order_ids":order_ids}),
             async move {
-                self.api_client
+                let response = self
+                    .api_client
                     .post_cancel_orders(
                         pair,
                         order_ids.into_iter().map(|order_id| order_id.0).collect(),
                     )
                     .await
-                    .map_err(TradingVenueError::Bitbank)?;
-                Ok(())
+                    .map_err(|error| match error {
+                        CancelOrdersError::InvalidCount(count) => {
+                            TradingVenueError::InvalidCancelOrderCount(count)
+                        }
+                        CancelOrdersError::Bitbank(error) => TradingVenueError::Bitbank(error),
+                    })?;
+                let orders = response
+                    .orders
+                    .into_iter()
+                    .map(|order| {
+                        let id = order
+                            .order_id
+                            .as_u64()
+                            .ok_or(TradingVenueError::Parse(ParseOrderError::InvalidOrderId))?;
+                        Ok(CancelOrderResult {
+                            order_id: OrderId(id),
+                            status: CancelOrderStatus::Reported(order.status),
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(CancelOrdersResult { orders })
             },
         ))
     }

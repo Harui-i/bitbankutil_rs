@@ -8,8 +8,8 @@ use crate::{
     market_event::{MarketEvent, MarketTrade},
     order_domain::{BalanceSnapshot, DesiredLimitOrder, OpenOrder, OrderId, OrderSide, OrderType},
     trading_venue::{
-        AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenue, TradingVenueError,
-        TradingVenueFuture,
+        AccountSnapshot, CancelOrderResult, CancelOrderStatus, CancelOrdersResult, PlacedOrder,
+        PlacementRequest, TradingVenue, TradingVenueError, TradingVenueFuture,
     },
     user_event::{OrderStatus, TradeLiquidity, UserEvent, UserOrderUpdate, UserTrade},
 };
@@ -550,28 +550,29 @@ impl PaperExecutionEngine {
         ))
     }
 
-    /// 取消を即時有効化する。成功は受付を表し、資金解放はwatermark確定後。
+    /// 取消を即時有効化する。結果には新たに受け付けた注文だけが含まれ、資金解放はwatermark確定後。
     /// 取消と同じmsに成立した取引は対象外（有効期間は開始・終了とも開区間）。
     /// 封鎖済みwatermark以下への取消は挿入せず、最初の未確定ms以降へ有効化する。
-    pub fn cancel_orders(&mut self, pair: &str, order_ids: Vec<OrderId>) {
+    pub fn cancel_orders(&mut self, pair: &str, order_ids: Vec<OrderId>) -> CancelOrdersResult {
+        let mut result = CancelOrdersResult::default();
         if !order_ids.iter().any(|id| {
             self.open_orders.get(id).is_some_and(|o| o.pair == pair)
                 && !self.cancel_at.contains_key(id)
         }) {
-            return;
+            return result;
         }
         let mut time = match self.operation_time() {
             Ok(time) => time,
             Err(_) => {
                 self.mark_incomplete("operation clock overflow");
-                return;
+                return result;
             }
         };
         // 封鎖済みのmsに取消を挿入すると、先に確定した同msの部分約定と矛盾する。
         if let Some(watermark) = self.watermark_ms {
             let Some(first_unsealed_ms) = watermark.checked_add(1) else {
                 self.mark_incomplete("cancellation after terminal watermark");
-                return;
+                return result;
             };
             time = time.max(first_unsealed_ms);
             self.time_floor = self.time_floor.max(time);
@@ -584,11 +585,16 @@ impl PaperExecutionEngine {
                 continue;
             }
             self.cancel_at.insert(order_id, time);
+            result.orders.push(CancelOrderResult {
+                order_id,
+                status: CancelOrderStatus::Pending,
+            });
             self.record_event(PaperEvent::OrderCancelPending {
                 order_id,
                 effective_at_ms: time,
             });
         }
+        result
     }
 
     fn exchange_now_ms(&self) -> Result<i64, PaperExecutionError> {

@@ -54,7 +54,10 @@ impl TradingVenue for ProbeVenue {
         &'a self,
         _pair: &'a str,
         _order_ids: Vec<bitbankutil_rs::order_domain::OrderId>,
-    ) -> bitbankutil_rs::trading_venue::TradingVenueFuture<'a, ()> {
+    ) -> bitbankutil_rs::trading_venue::TradingVenueFuture<
+        'a,
+        bitbankutil_rs::trading_venue::CancelOrdersResult,
+    > {
         Box::pin(async { panic!("unexpected cancellation") })
     }
 

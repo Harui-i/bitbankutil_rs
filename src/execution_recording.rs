@@ -586,6 +586,7 @@ async fn recorded_operation<T: Serialize>(
                     TradingVenueError::Paper(e) => ("paper", json!(e)),
                     TradingVenueError::StatePoisoned => ("state_poisoned", Value::Null),
                     TradingVenueError::Unavailable => ("unavailable", Value::Null),
+                    TradingVenueError::InvalidCancelOrderCount(e) => ("invalid_cancel_order_count", json!(e)),
                 };
                 json!({"operation": name, "success": false, "error": category, "details": details})
             }

@@ -107,13 +107,15 @@ impl BotStrategy<PaperTradingVenue> for Strategy {
                     .account_snapshot("btc_jpy")
                     .await
                     .map_err(|e| format!("{e:?}"))?;
-                ctx.venue()
-                    .cancel_orders(
-                        "btc_jpy",
-                        account.open_orders.iter().map(|o| o.order_id).collect(),
-                    )
-                    .await
-                    .map_err(|e| format!("{e:?}"))?;
+                if !account.open_orders.is_empty() {
+                    ctx.venue()
+                        .cancel_orders(
+                            "btc_jpy",
+                            account.open_orders.iter().map(|o| o.order_id).collect(),
+                        )
+                        .await
+                        .map_err(|e| format!("{e:?}"))?;
+                }
                 if let Some((price, _)) = depth.best_bid() {
                     ctx.venue()
                         .place_order(
