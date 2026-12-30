@@ -10,13 +10,15 @@ mod tests;
 pub use events::*;
 
 use crate::{
-    bitbank_private::BitbankPrivateApiClient, bitbank_structs::BitbankChannelAndTokenResponse,
+    bitbank_private::BitbankPrivateApiClient,
+    bitbank_structs::BitbankChannelAndTokenResponse,
+    trading_venue::{TradingVenue, TradingVenueError, TradingVenueFuture},
     user_event::UserStreamResyncReason,
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::VecDeque, fmt, time::Duration};
+use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 
 const PUBNUB_ENDPOINT: &str = "https://ps.pndsn.com";
 const SUBSCRIBE_KEY: &str = "sub-c-ecebae8e-dd60-11e6-b6b1-02ee2ddab7fe";
@@ -114,8 +116,54 @@ impl BitbankPrivateStreamError {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct PrivateStreamSource {
-    pub(crate) private_api: BitbankPrivateApiClient,
+    credentials_provider: Arc<dyn PrivateStreamCredentials>,
     pub(crate) pubnub_endpoint: Option<Url>,
+}
+
+trait PrivateStreamCredentials: Send + Sync {
+    fn get_channel_and_token(&self) -> TradingVenueFuture<'_, BitbankChannelAndTokenResponse>;
+}
+
+impl PrivateStreamCredentials for BitbankPrivateApiClient {
+    fn get_channel_and_token(&self) -> TradingVenueFuture<'_, BitbankChannelAndTokenResponse> {
+        Box::pin(async move {
+            BitbankPrivateApiClient::get_channel_and_token(self)
+                .await
+                .map_err(TradingVenueError::Bitbank)
+        })
+    }
+}
+
+struct VenueCredentials<V>(V);
+
+impl<V: TradingVenue> PrivateStreamCredentials for VenueCredentials<V> {
+    fn get_channel_and_token(&self) -> TradingVenueFuture<'_, BitbankChannelAndTokenResponse> {
+        self.0.private_stream_credentials()
+    }
+}
+
+impl PrivateStreamSource {
+    pub(crate) fn from_client(
+        private_api: BitbankPrivateApiClient,
+        pubnub_endpoint: Option<Url>,
+    ) -> Self {
+        Self {
+            credentials_provider: Arc::new(private_api),
+            pubnub_endpoint,
+        }
+    }
+
+    /// Private Stream の認証取得を、指定した venue の
+    /// [`TradingVenue::private_stream_credentials`] 経由に切り替える。
+    ///
+    /// レート制限や共有 QUERY 予算を管理するラッパーが、内側の venue から得た
+    /// source に適用する。予算の確保と操作の記録は venue 実装側で行う。
+    pub fn with_trading_venue<V: TradingVenue>(self, venue: V) -> Self {
+        Self {
+            credentials_provider: Arc::new(VenueCredentials(venue)),
+            pubnub_endpoint: self.pubnub_endpoint,
+        }
+    }
 }
 
 pub(crate) enum PrivateStreamUpdate {
@@ -128,7 +176,7 @@ pub(crate) enum PrivateStreamUpdate {
 /// `next_event` の呼び出し中にロングポーリングする。受信ループを中断し、
 /// `close` を呼ぶかインスタンスを破棄すると購読が終了する。
 pub struct BitbankPrivateStream {
-    private_api: BitbankPrivateApiClient,
+    credentials_provider: Arc<dyn PrivateStreamCredentials>,
     http: Client,
     pubnub_endpoint: Url,
     credentials: BitbankChannelAndTokenResponse,
@@ -173,16 +221,27 @@ impl BitbankPrivateStream {
         private_api: &BitbankPrivateApiClient,
         pubnub_endpoint: Url,
     ) -> Result<Self, BitbankPrivateStreamError> {
+        let source = PrivateStreamSource::from_client(private_api.clone(), Some(pubnub_endpoint));
+        Self::connect_source(&source).await
+    }
+
+    pub(crate) async fn connect_source(
+        source: &PrivateStreamSource,
+    ) -> Result<Self, BitbankPrivateStreamError> {
+        let endpoint = source
+            .pubnub_endpoint
+            .clone()
+            .unwrap_or_else(|| Url::parse(PUBNUB_ENDPOINT).unwrap());
         let http = Client::builder()
             .connect_timeout(HANDSHAKE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| BitbankPrivateStreamError::ClientBuild)?;
-        let credentials = get_credentials(private_api).await?;
+        let credentials = get_credentials(source.credentials_provider.as_ref()).await?;
         let mut stream = Self {
-            private_api: private_api.clone(),
+            credentials_provider: source.credentials_provider.clone(),
             http,
-            pubnub_endpoint,
+            pubnub_endpoint: endpoint,
             credentials,
             cursor: None,
             pending: VecDeque::new(),
@@ -199,16 +258,6 @@ impl BitbankPrivateStream {
                 .await?;
         }
         Ok(stream)
-    }
-
-    pub(crate) async fn connect_source(
-        source: &PrivateStreamSource,
-    ) -> Result<Self, BitbankPrivateStreamError> {
-        let endpoint = source
-            .pubnub_endpoint
-            .clone()
-            .unwrap_or_else(|| Url::parse(PUBNUB_ENDPOINT).unwrap());
-        Self::connect_to(&source.private_api, endpoint).await
     }
 
     /// 次の通知を待つ。通信断・一時的な HTTP エラー時は最後の位置から再試行する。
@@ -355,7 +404,7 @@ impl BitbankPrivateStream {
     }
 
     async fn refresh_token(&mut self) -> Result<bool, BitbankPrivateStreamError> {
-        let credentials = get_credentials(&self.private_api).await?;
+        let credentials = get_credentials(self.credentials_provider.as_ref()).await?;
         let changed = credentials.pubnub_channel != self.credentials.pubnub_channel;
         if changed {
             self.cursor = None;
@@ -417,16 +466,20 @@ impl BitbankPrivateStream {
 }
 
 async fn get_credentials(
-    private_api: &BitbankPrivateApiClient,
+    credentials_provider: &dyn PrivateStreamCredentials,
 ) -> Result<BitbankChannelAndTokenResponse, BitbankPrivateStreamError> {
-    let credentials = tokio::time::timeout(HANDSHAKE_TIMEOUT, private_api.get_channel_and_token())
-        .await
-        .map_err(|_| BitbankPrivateStreamError::ChannelAndToken {
-            exchange_code: None,
-        })?
-        .map_err(|error| BitbankPrivateStreamError::ChannelAndToken {
-            exchange_code: crate::error_diagnostics::api(&error).1,
-        })?;
+    let credentials = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        credentials_provider.get_channel_and_token(),
+    )
+    .await
+    .map_err(|_| BitbankPrivateStreamError::ChannelAndToken {
+        exchange_code: None,
+    })?
+    .map_err(|error| {
+        let (_, exchange_code, _) = crate::error_diagnostics::venue(&error);
+        BitbankPrivateStreamError::ChannelAndToken { exchange_code }
+    })?;
     if credentials.pubnub_channel.is_empty() || credentials.pubnub_token.is_empty() {
         return Err(BitbankPrivateStreamError::ChannelAndToken {
             exchange_code: None,

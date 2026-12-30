@@ -28,6 +28,7 @@
 
 新規発注の HTTP タイムアウトは `bb_client.with_post_order_timeout(Duration::from_millis(500))` で上書きできます。
 この設定は同じクライアントを使う `BitbankTradingVenue::place_order` にも適用されます。残高照会や注文取消は通常のタイムアウトで実行します。
+取得・取消などの HTTP 再試行を無効にして 1 操作を 1 リクエストに固定する場合は `bb_client.without_http_retries()` を使います。
 
 ### bitbankのPublic APIを利用した処理(ティッカーの取得など)
 
