@@ -32,7 +32,7 @@ pub(super) struct Part {
 pub(super) enum QueryEvent {
     Sample {
         id: u64,
-        pair: String,
+        pair: Option<String>,
         endpoint: Endpoint,
         requested: i64,
         response_delay: i64,
@@ -48,7 +48,7 @@ pub(super) enum QueryEvent {
 impl PaperTradingVenue {
     fn submit_query(
         &self,
-        pair: &str,
+        pair: Option<&str>,
         endpoint: Endpoint,
     ) -> Result<oneshot::Receiver<Result<Part, TradingVenueError>>, TradingVenueError> {
         let (tx, rx) = oneshot::channel();
@@ -67,10 +67,22 @@ impl PaperTradingVenue {
         Ok(rx)
     }
 
-    async fn query_part(&self, pair: &str, endpoint: Endpoint) -> Result<Part, TradingVenueError> {
+    async fn query_part(
+        &self,
+        pair: Option<&str>,
+        endpoint: Endpoint,
+    ) -> Result<Part, TradingVenueError> {
         self.submit_query(pair, endpoint)?
             .await
             .map_err(|_| TradingVenueError::Unavailable)?
+    }
+
+    pub(super) async fn query_balances(&self) -> Result<Vec<BalanceSnapshot>, TradingVenueError> {
+        let part = self.query_part(None, Endpoint::Balances).await?;
+        let Values::Balances(balances) = part.values else {
+            unreachable!()
+        };
+        Ok(balances)
     }
 
     pub(super) async fn query_account(
@@ -79,8 +91,8 @@ impl PaperTradingVenue {
     ) -> Result<AccountSnapshot, TradingVenueError> {
         // 実venueと同じく並行開始。片方の失敗でももう片方の要求を無かったことにしない。
         let (orders, balances) = tokio::join!(
-            self.query_part(pair, Endpoint::Orders),
-            self.query_part(pair, Endpoint::Balances),
+            self.query_part(Some(pair), Endpoint::Orders),
+            self.query_part(Some(pair), Endpoint::Balances),
         );
         let orders = orders?;
         let balances = balances?;
@@ -130,7 +142,9 @@ pub(super) fn process(
             reply,
         } => {
             let result = (|| {
-                if pair != engine.config.pair {
+                if let Some(pair) = pair
+                    && pair != engine.config.pair
+                {
                     Err(TradingVenueError::Paper(
                         PaperExecutionError::PairMismatch {
                             expected: engine.config.pair.clone(),

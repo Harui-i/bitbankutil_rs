@@ -174,6 +174,14 @@ pub trait TradingVenue: Clone + Send + Sync + 'static {
     fn recorder(&self) -> Option<crate::execution_recording::ExecutionRecorder> {
         None
     }
+    /// ペアを指定せず口座全体の残高を照会する。
+    ///
+    /// live trading では `GET /user/assets` だけを使い、paper trading と backtest では
+    /// 残高照会用の遅延に従う。残高照会に対応しない venue は `Unavailable` を返す。
+    fn balances(&self) -> TradingVenueFuture<'_, Vec<BalanceSnapshot>> {
+        Box::pin(async { Err(TradingVenueError::Unavailable) })
+    }
+
     fn account_snapshot<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, AccountSnapshot>;
 
     /// キャッシュ同期用にスナップショットを取得する。
@@ -263,14 +271,18 @@ fn convert_account_snapshot(
             .map(OpenOrder::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(TradingVenueError::Parse)?,
-        balances: assets
-            .assets
-            .iter()
-            .map(BalanceSnapshot::try_from)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(TradingVenueError::Parse)?,
+        balances: convert_balances(assets)?,
         query: None,
     })
+}
+
+fn convert_balances(assets: BitbankAssetsData) -> Result<Vec<BalanceSnapshot>, TradingVenueError> {
+    assets
+        .assets
+        .iter()
+        .map(BalanceSnapshot::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(TradingVenueError::Parse)
 }
 
 #[derive(Clone)]
@@ -349,6 +361,22 @@ impl TradingVenue for BitbankTradingVenue {
     }
     fn recorder(&self) -> Option<crate::execution_recording::ExecutionRecorder> {
         self.recorder.clone()
+    }
+
+    fn balances(&self) -> TradingVenueFuture<'_, Vec<BalanceSnapshot>> {
+        Box::pin(crate::execution_recording::operation(
+            self.recorder.as_ref(),
+            "balances",
+            serde_json::json!({}),
+            async move {
+                let assets = self
+                    .api_client
+                    .get_assets()
+                    .await
+                    .map_err(TradingVenueError::Bitbank)?;
+                convert_balances(assets)
+            },
+        ))
     }
 
     fn account_snapshot<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, AccountSnapshot> {

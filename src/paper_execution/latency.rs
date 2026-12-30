@@ -107,7 +107,7 @@ enum PendingOperation {
     Query {
         id: u64,
         kind: &'static str,
-        pair: String,
+        pair: Option<String>,
         requested: i64,
         sample: i64,
         response: i64,
@@ -895,6 +895,22 @@ impl TradingVenue for PaperTradingVenue {
         }
         self.engine.lock().unwrap().mark_incomplete(reason);
     }
+    fn balances(&self) -> TradingVenueFuture<'_, Vec<BalanceSnapshot>> {
+        Box::pin(async move {
+            let recorder = self.recorder();
+            if recorder.is_none() {
+                return self.query_balances().await;
+            }
+            crate::execution_recording::operation(
+                recorder.as_ref(),
+                "balances",
+                serde_json::json!({}),
+                self.query_balances(),
+            )
+            .await
+        })
+    }
+
     fn account_snapshot<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, AccountSnapshot> {
         Box::pin(async move {
             let recorder = self.recorder();
@@ -1280,7 +1296,7 @@ fn enqueue_cancel(
 fn enqueue_query(
     s: &mut State,
     e: &PaperExecutionEngine,
-    pair: &str,
+    pair: Option<&str>,
     endpoint: query::Endpoint,
     reply: impl FnOnce(u64) -> Reply<query::Part>,
 ) -> Result<u64, TradingVenueError> {
@@ -1297,7 +1313,7 @@ fn enqueue_query(
     let info = PendingOperation::Query {
         id,
         kind: endpoint.name(),
-        pair: pair.into(),
+        pair: pair.map(str::to_owned),
         requested: now,
         sample: sample_at,
         response: response_at,
@@ -1309,7 +1325,7 @@ fn enqueue_query(
         sample_at,
         Internal::Query(QueryEvent::Sample {
             id,
-            pair: pair.into(),
+            pair: pair.map(str::to_owned),
             endpoint,
             requested: now,
             response_delay: latency.response_ms,

@@ -234,7 +234,7 @@ impl OwnedPaperExecution {
         pair: &str,
         endpoint: query::Endpoint,
     ) -> Result<(), TradingVenueError> {
-        let id = enqueue_query(&mut self.state, &self.engine, pair, endpoint, |id| {
+        let id = enqueue_query(&mut self.state, &self.engine, Some(pair), endpoint, |id| {
             Reply::Command(id)
         })?;
         self.query_tokens.insert(id, (token, endpoint));
