@@ -2593,38 +2593,50 @@ mod tests {
         let reason = UserStreamResyncReason::TransportError;
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            for (amount, status) in [
-                (literal("1"), None),
-                (literal("2"), Some(UserStreamStatus::Connected)),
-                (literal("3"), Some(UserStreamStatus::Reconnected { reason })),
-            ] {
-                if matches!(status, Some(UserStreamStatus::Reconnected { .. })) {
-                    sender
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Disconnected { reason },
-                        )))
-                        .await
-                        .unwrap();
-                    assert!(!account_state.is_pair_synced("btc_jpy"));
-                }
-                let needs_sync = !matches!(status, Some(UserStreamStatus::Connected));
-                if let Some(status) = status {
-                    sender
-                        .send(BotEvent::User(UserEvent::StreamStatus(status)))
-                        .await
-                        .unwrap();
-                }
-                let (pair, complete) = requests.recv().await.unwrap();
-                assert_eq!(pair, "btc_jpy");
-                if needs_sync {
-                    assert!(!account_state.is_pair_synced(&pair));
-                }
-                complete.send(amount).unwrap();
-                while account_state.balance("jpy").map(|b| b.free_amount) != Some(amount) {
-                    tokio::task::yield_now().await;
-                }
-                assert!(account_state.is_pair_synced(&pair));
+            // 起動直後の初期同期
+            let (pair, complete) = requests.recv().await.unwrap();
+            assert_eq!(pair, "btc_jpy");
+            complete.send(literal("1")).unwrap();
+            while account_state.balance("jpy").map(|b| b.free_amount) != Some(literal("1")) {
+                tokio::task::yield_now().await;
             }
+            assert!(account_state.is_pair_synced("btc_jpy"));
+
+            // 同期済みペアへの Connected 通知では追加のスナップショットを取得しない。
+            sender
+                .send(BotEvent::User(UserEvent::StreamStatus(
+                    UserStreamStatus::Connected,
+                )))
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), requests.recv())
+                    .await
+                    .is_err()
+            );
+
+            // 切断で同期状態を失効させ、再接続時に再同期する。
+            sender
+                .send(BotEvent::User(UserEvent::StreamStatus(
+                    UserStreamStatus::Disconnected { reason },
+                )))
+                .await
+                .unwrap();
+            assert!(!account_state.is_pair_synced("btc_jpy"));
+            sender
+                .send(BotEvent::User(UserEvent::StreamStatus(
+                    UserStreamStatus::Reconnected { reason },
+                )))
+                .await
+                .unwrap();
+            let (pair, complete) = requests.recv().await.unwrap();
+            assert_eq!(pair, "btc_jpy");
+            assert!(!account_state.is_pair_synced(&pair));
+            complete.send(literal("2")).unwrap();
+            while account_state.balance("jpy").map(|b| b.free_amount) != Some(literal("2")) {
+                tokio::task::yield_now().await;
+            }
+            assert!(account_state.is_pair_synced(&pair));
         })
         .await
         .unwrap();
@@ -3095,6 +3107,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bot_runner_skips_auto_sync_retry_when_pair_is_synced_during_backoff() {
+        use crate::order_domain::{BalanceSnapshot, OrderId};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        #[derive(Clone)]
+        struct BackoffVenue {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl TradingVenue for BackoffVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        return Err(TradingVenueError::Unavailable);
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<BackoffVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, BackoffVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let venue = BackoffVenue {
+            calls: calls.clone(),
+        };
+        let mut runner =
+            BotRunner::new(Noop, venue.clone()).with_auto_account_sync(vec!["btc_jpy".into()]);
+        let account_state = runner.account_state().clone();
+        let waker = std::task::Waker::noop();
+
+        // 初回の自動同期は Unavailable で失敗し、実時間バックオフ待機に入る。
+        runner.poll_auto_sync(&waker, false);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 待機中に外部から同期を完了させる。
+        assert!(
+            account_state
+                .ensure_synced(&venue, "btc_jpy")
+                .await
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(account_state.is_pair_synced("btc_jpy"));
+
+        // バックオフ明けの再開時に追加の account_snapshot を発行しない。
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        runner.poll_auto_sync(&waker, false);
+
+        // 初回の失敗と外部からの ensure_synced 成功の2回だけ。バックオフ後の自動再試行は不要。
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+    }
+
+    #[tokio::test]
     async fn bot_runner_resyncs_earlier_pairs_after_a_new_resync_trigger_during_retries() {
         use crate::account_state::AccountStateHandle;
         use crate::order_domain::{BalanceSnapshot, OrderId};
@@ -3244,10 +3355,10 @@ mod tests {
                     if pair == "eth_jpy"
                         && let Some(handle) = account_state
                     {
-                        // スナップショット取得中の残高更新により、この同期は曖昧になる。
+                        // スナップショット取得中に対象ペアのベース資産が更新され、この同期は曖昧になる。
                         handle.apply_user_event(
                             &UserEvent::BalanceUpdated(vec![BalanceSnapshot {
-                                asset: "jpy".into(),
+                                asset: "eth".into(),
                                 free_amount: literal("500"),
                                 locked_amount: literal("0"),
                                 onhand_amount: literal("500"),
@@ -3904,13 +4015,17 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                             let mut retry = false;
                             'pairs: while pair_index < pairs.len() {
                                 let pair = &pairs[pair_index];
+                                if account_state.is_pair_synced(pair) {
+                                    pair_index += 1;
+                                    continue 'pairs;
+                                }
                                 for attempt in 1..=MAX_AMBIGUOUS_SYNC_ATTEMPTS {
                                     tracing::debug!(
                                         event = "account_state_sync_started",
                                         pair = %crate::telemetry::safe(pair),
                                         attempt
                                     );
-                                    match account_state.sync(&venue, pair).await {
+                                    match account_state.ensure_synced(&venue, pair).await {
                                         Ok(_) if account_state.is_pair_synced(pair) => {
                                             tracing::debug!(
                                                 event = "account_state_sync_finished",
