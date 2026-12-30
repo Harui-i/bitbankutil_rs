@@ -125,6 +125,8 @@ impl BitbankPrivateApiClient {
         options: Option<Vec<BitbankOption>>,
     ) -> BitbankPrivateApiClient {
         let mut client_options = BitbankOptions::default();
+        // 依存crateの既定値が変わっても、予算外の再試行を増やさない。
+        client_options.request_config.max_try = 1;
 
         client_options.update(BitbankOption::HttpAuth(true));
         client_options.update(BitbankOption::HttpUrl(BitbankHttpUrl::Private));
@@ -150,6 +152,17 @@ impl BitbankPrivateApiClient {
             post_order_timeout: None,
             transport: Default::default(),
         }
+    }
+
+    /// すべての Private API HTTP 要求で再試行を行わないよう固定する。
+    ///
+    /// 新規注文と出金申請は従来から 1 回だけ送信する。このメソッドは取得・取消・
+    /// 出金先照会などの操作も 1 操作につき HTTP 要求 1 回に限定する。
+    /// 共有レート制限や API 予算管理と実リクエスト回数を一致させたい場合に使う。
+    /// `BitbankOption::RequestConfig` の `max_try` を設定していても、この指定が優先される。
+    pub fn without_http_retries(mut self) -> Self {
+        self.options.request_config.max_try = 1;
+        self
     }
 
     /// 新規発注に使う HTTP タイムアウトを上書きする。
@@ -1565,6 +1578,27 @@ mod recording_tests {
             assert_eq!(attempts[0].data["stage"], expected_stage);
             assert_eq!(attempts[0].data["will_retry"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn private_client_defaults_to_one_http_attempt_and_explicitly_disables_retries() {
+        let default = BitbankPrivateApiClient::new("key".into(), "secret".into(), None);
+        assert_eq!(default.options.request_config.max_try, 1);
+
+        let (client, memory, _, server) = client(vec![None], 3);
+        assert_eq!(client.options.request_config.max_try, 3);
+        let client = client.without_http_retries();
+        assert_eq!(client.options.request_config.max_try, 1);
+        assert!(client.get_assets().await.is_err());
+        server.join().unwrap();
+
+        let records = read_records(&memory.0.lock().unwrap()[..]).unwrap();
+        let attempts: Vec<_> = records
+            .iter()
+            .filter(|r| r.kind == "http_finished")
+            .collect();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].data["will_retry"], false);
     }
 
     #[tokio::test]
