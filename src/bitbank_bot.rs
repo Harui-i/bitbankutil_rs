@@ -741,7 +741,7 @@ async fn run_bitbank_private_feed<E>(
                 );
                 let _ = event_tx
                     .send(BotEvent::User(UserEvent::StreamStatus(
-                        UserStreamStatus::Disconnected { reason },
+                        UserStreamStatus::Terminated { reason },
                     )))
                     .await;
                 break 'connect;
@@ -966,7 +966,7 @@ async fn run_bitbank_private_feed<E>(
                     stream.close();
                     let _ = event_tx
                         .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Disconnected { reason },
+                            UserStreamStatus::Terminated { reason },
                         )))
                         .await;
                     break 'connect;
@@ -1192,15 +1192,13 @@ where
         let event_tx = actor.event_sender();
         let mut feed_handles = Vec::new();
 
-        if let Some(source) = private_stream_source {
-            let tx = event_tx.clone();
-            let handle = tokio::spawn(
-                run_bitbank_private_feed(source, tx)
+        let private_feed_handle = private_stream_source.map(|source| {
+            tokio::spawn(
+                run_bitbank_private_feed(source, event_tx.clone())
                     .in_current_span()
                     .with_current_subscriber(),
-            );
-            feed_handles.push(handle);
-        }
+            )
+        });
 
         for pair in self.pairs {
             let pair_options = duplicate_bitbank_options(&self.default_options);
@@ -1243,6 +1241,7 @@ where
 
         BitbankBotRuntime {
             bot_handle: Some(actor),
+            private_feed_handle,
             feed_handles,
         }
     }
@@ -1259,6 +1258,7 @@ impl<S: BotStrategy> BitbankBotBuilder<S, NoTradingVenue> {
 /// フィードタスクが中止される。正常に停止する必要がある場合は[`Self::shutdown`]を呼び出す。
 pub struct BitbankBotRuntime<E> {
     bot_handle: Option<BotHandle<E>>,
+    private_feed_handle: Option<JoinHandle<()>>,
     feed_handles: Vec<JoinHandle<()>>,
 }
 
@@ -1278,8 +1278,16 @@ impl<E: Send + 'static> BitbankBotRuntime<E> {
             .account_state()
     }
 
+    /// Private Stream タスクが終了したかを返す。購読を設定していない場合は `None`。
+    /// 致命的エラーの理由は口座キャッシュの `stream_termination_reason()` から取得できる。
+    pub fn is_private_stream_finished(&self) -> Option<bool> {
+        self.private_feed_handle
+            .as_ref()
+            .map(JoinHandle::is_finished)
+    }
+
     pub async fn shutdown(mut self) -> Result<(), String> {
-        for handle in &self.feed_handles {
+        for handle in self.feed_handles.iter().chain(&self.private_feed_handle) {
             handle.abort();
         }
         match self.bot_handle.take() {
@@ -1291,7 +1299,7 @@ impl<E: Send + 'static> BitbankBotRuntime<E> {
 
 impl<E> Drop for BitbankBotRuntime<E> {
     fn drop(&mut self) {
-        for handle in &self.feed_handles {
+        for handle in self.feed_handles.iter().chain(&self.private_feed_handle) {
             handle.abort();
         }
         if let Some(bot_handle) = self.bot_handle.take() {
@@ -2122,10 +2130,22 @@ mod tests {
             .unwrap();
         assert_eq!(
             status,
-            UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+            UserEvent::StreamStatus(UserStreamStatus::Terminated {
                 reason: UserStreamResyncReason::AuthFailed
             })
         );
+        assert_eq!(
+            runtime.account_state().stream_termination_reason(),
+            Some(UserStreamResyncReason::AuthFailed)
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.is_private_stream_finished() == Some(false) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(runtime.is_private_stream_finished(), Some(true));
         runtime.shutdown().await.unwrap();
         auth_server.join().unwrap();
 
@@ -2172,6 +2192,7 @@ mod tests {
             r#"{"success":1,"data":{"pubnub_channel":"","pubnub_token":""}}"#;
         let auth_recovered =
             r#"{"success":1,"data":{"pubnub_channel":"channel-a","pubnub_token":"token-2"}}"#;
+        let auth_still_rejected = r#"{"success":1,"data":{"pubnub_channel":"channel-a","pubnub_token":"rejected-token"}}"#;
         let (private_api, auth_server) = serve([
             ("GET /v1/user/subscribe HTTP/1.1", None, auth_first),
             (
@@ -2179,6 +2200,7 @@ mod tests {
                 None,
                 auth_transient_failure,
             ),
+            ("GET /v1/user/subscribe HTTP/1.1", None, auth_still_rejected),
             ("GET /v1/user/subscribe HTTP/1.1", None, auth_recovered),
         ]);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2197,6 +2219,7 @@ mod tests {
                 ("token-1", "100", Some("1"), 503, ""),
                 ("token-1", "100", Some("1"), 403, ""),
                 // 同一チャンネルで復旧するためカーソル（tt=100, tr=1）を維持したまま再購読する。
+                ("rejected-token", "100", Some("1"), 401, ""),
                 ("token-2", "100", Some("1"), 200, recovered_batch),
             ];
             for (expected_auth, expected_tt, expected_tr, status, body) in expected {

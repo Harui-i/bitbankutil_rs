@@ -24,6 +24,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(330);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_AUTH_REFRESH_ATTEMPTS: u32 = 3;
 
 /// 購読・通知受信のエラー。認証情報、URL、通知本文は保持しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +134,7 @@ pub struct BitbankPrivateStream {
     credentials: BitbankChannelAndTokenResponse,
     cursor: Option<Cursor>,
     pending: VecDeque<PubNubMessage>,
-    needs_token: bool,
+    rejected_token: Option<BitbankPrivateStreamError>,
 }
 
 #[derive(Deserialize)]
@@ -185,14 +186,17 @@ impl BitbankPrivateStream {
             credentials,
             cursor: None,
             pending: VecDeque::new(),
-            needs_token: false,
+            rejected_token: None,
         };
-        match stream.subscribe().await {
-            Err(error) if is_auth_error(error) => {
-                let _ = stream.refresh_token().await?;
-                stream.subscribe().await?;
+        let mut auth_attempts = 0;
+        while let Err(error) = stream.subscribe().await {
+            if !is_auth_error(error) {
+                return Err(error);
             }
-            result => result?,
+            stream.rejected_token = Some(error);
+            stream
+                .refresh_rejected_token(error, &mut auth_attempts)
+                .await?;
         }
         Ok(stream)
     }
@@ -208,7 +212,8 @@ impl BitbankPrivateStream {
     }
 
     /// 次の通知を待つ。通信断・一時的な HTTP エラー時は最後の位置から再試行する。
-    /// トークンを拒否された場合は取得し直し、同じチャンネルなら受信位置を引き継ぐ。
+    /// トークンを拒否された場合は最大3回まで再取得し、2回目以降は待機時間を延ばす。
+    /// 同じチャンネルなら受信位置を引き継ぐ。
     /// 通知のデコードに失敗した場合はその通知のエラーを返し、次回は後続の通知を読む。
     ///
     /// 通信断中の通知が PubNub の保持範囲を超えることがある。残高や注文をローカルで
@@ -229,7 +234,7 @@ impl BitbankPrivateStream {
     ) -> Result<PrivateStreamUpdate, BitbankPrivateStreamError> {
         let mut on_disconnect = Some(on_disconnect);
         let mut retry_delay = INITIAL_RETRY_DELAY;
-        let mut refreshed = false;
+        let mut auth_attempts = 0;
         let mut had_transport_retry = false;
         let mut had_token_refresh = false;
         let mut channel_changed = false;
@@ -243,34 +248,19 @@ impl BitbankPrivateStream {
                 }
             }
 
-            if self.needs_token {
-                match self.refresh_token().await {
-                    Ok(changed) => {
-                        had_token_refresh = true;
-                        channel_changed |= changed;
-                        refreshed = true;
-                    }
-                    Err(error) if error.is_retryable_credentials() => {
-                        tracing::warn!(
-                            event = "private_stream_retrying",
-                            reason_code = error.reason_code(),
-                            exchange_code = error.exchange_code(),
-                            retry_delay_ms = retry_delay.as_millis() as u64,
-                            action = "retry_token_refresh"
-                        );
-                        had_transport_retry = true;
-                        tokio::time::sleep(retry_delay).await;
-                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
+            if let Some(error) = self.rejected_token {
+                let (changed, retried_credentials) = self
+                    .refresh_rejected_token(error, &mut auth_attempts)
+                    .await?;
+                channel_changed |= changed;
+                had_transport_retry |= retried_credentials;
+                had_token_refresh = true;
             }
 
             match self.subscribe().await {
                 Ok(()) => {
                     retry_delay = INITIAL_RETRY_DELAY;
-                    refreshed = false;
+                    auth_attempts = 0;
                     let recovery_reason = if channel_changed {
                         Some(UserStreamResyncReason::ChannelChanged)
                     } else if had_transport_retry {
@@ -285,24 +275,10 @@ impl BitbankPrivateStream {
                     }
                 }
                 Err(error) if is_auth_error(error) => {
-                    tracing::warn!(
-                        event = "private_stream_auth_retry",
-                        reason_code = error.reason_code(),
-                        http_status = error.http_status(),
-                        already_refreshed = refreshed,
-                        action = if refreshed {
-                            "stop_retry"
-                        } else {
-                            "refresh_token"
-                        }
-                    );
-                    self.needs_token = true;
+                    self.rejected_token = Some(error);
                     if let Some(notify) = on_disconnect.take()
                         && !notify(UserStreamResyncReason::AuthFailed).await
                     {
-                        return Err(error);
-                    }
-                    if refreshed {
                         return Err(error);
                     }
                 }
@@ -333,6 +309,51 @@ impl BitbankPrivateStream {
         drop(self);
     }
 
+    async fn refresh_rejected_token(
+        &mut self,
+        rejection: BitbankPrivateStreamError,
+        attempts: &mut u32,
+    ) -> Result<(bool, bool), BitbankPrivateStreamError> {
+        let mut retried_credentials = false;
+        while *attempts < MAX_AUTH_REFRESH_ATTEMPTS {
+            let delay = match *attempts {
+                0 => Duration::ZERO,
+                previous => INITIAL_RETRY_DELAY * (1 << (previous - 1)),
+            };
+            *attempts += 1;
+            tracing::warn!(
+                event = "private_stream_auth_retry",
+                reason_code = rejection.reason_code(),
+                http_status = rejection.http_status(),
+                attempt = *attempts,
+                retry_delay_ms = delay.as_millis() as u64,
+                action = "refresh_token"
+            );
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            match self.refresh_token().await {
+                Ok(changed) => return Ok((changed, retried_credentials)),
+                Err(error) if error.is_retryable_credentials() => {
+                    retried_credentials = true;
+                    let will_retry = *attempts < MAX_AUTH_REFRESH_ATTEMPTS;
+                    tracing::warn!(
+                        event = "private_stream_retrying",
+                        reason_code = error.reason_code(),
+                        exchange_code = error.exchange_code(),
+                        action = if will_retry {
+                            "retry_token_refresh"
+                        } else {
+                            "stop_retry"
+                        }
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(rejection)
+    }
+
     async fn refresh_token(&mut self) -> Result<bool, BitbankPrivateStreamError> {
         let credentials = get_credentials(&self.private_api).await?;
         let changed = credentials.pubnub_channel != self.credentials.pubnub_channel;
@@ -340,7 +361,7 @@ impl BitbankPrivateStream {
             self.cursor = None;
         }
         self.credentials = credentials;
-        self.needs_token = false;
+        self.rejected_token = None;
         Ok(changed)
     }
 
