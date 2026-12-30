@@ -119,7 +119,7 @@ pub struct SyncToken(u64);
 struct InFlightSync {
     pair: String,
     order_events: Vec<InFlightOrderEvent>,
-    balance_updated: bool,
+    updated_assets: BTreeSet<String>,
     resync_reason: Option<UserStreamResyncReason>,
     overflowed: bool,
 }
@@ -135,9 +135,19 @@ impl InFlightSync {
         Self {
             pair: pair.to_owned(),
             order_events: Vec::new(),
-            balance_updated: false,
+            updated_assets: BTreeSet::new(),
             resync_reason: None,
             overflowed: false,
+        }
+    }
+
+    fn balance_updated_for_pair(&self, pair: &str) -> bool {
+        // ペア形式が不明ならすべての資産を対象とする。
+        match pair.split_once('_') {
+            Some((base, quote)) => {
+                self.updated_assets.contains(base) || self.updated_assets.contains(quote)
+            }
+            None => !self.updated_assets.is_empty(),
         }
     }
 }
@@ -397,7 +407,8 @@ impl AccountState {
     /// 対象ペアの注文イベントはスナップショット適用後に整合処理する。
     /// 対象ペアの注文または構成資産の残高が同期中に更新された場合は、
     /// スナップショットとの鮮度順序を保証できないため要再同期とする。
-    /// 残高には REST の値を採用し、接続状態や約定履歴は受信時の状態を維持する。
+    /// 残高には REST の値を採用し、同期中に更新された資産を使う他のペアも要再同期とする。
+    /// 接続状態や約定履歴は受信時の状態を維持する。
     pub fn finish_sync(
         &mut self,
         token: SyncToken,
@@ -415,6 +426,8 @@ impl AccountState {
 
         let pair = in_flight.pair.as_str();
         self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
+        self.synced_pairs
+            .retain(|synced_pair| !in_flight.balance_updated_for_pair(synced_pair));
 
         for event in &in_flight.order_events {
             match event {
@@ -435,7 +448,7 @@ impl AccountState {
             self.sync_state = AccountSyncState::NeedsResync { reason };
             self.synced_pairs.remove(pair);
         } else if in_flight.overflowed
-            || in_flight.balance_updated
+            || in_flight.balance_updated_for_pair(pair)
             || !in_flight.order_events.is_empty()
         {
             self.sync_state = AccountSyncState::Unsynced;
@@ -537,12 +550,9 @@ impl AccountState {
                         (!relevant.is_empty()).then_some(InFlightOrderEvent::Invalidate(relevant))
                     }
                     UserEvent::BalanceUpdated(balances) => {
-                        // ペア形式が不明ならすべての資産を対象とする。
-                        in_flight.balance_updated |= balances.iter().any(|balance| {
-                            pair.split_once('_').is_none_or(|(base, quote)| {
-                                balance.asset == base || balance.asset == quote
-                            })
-                        });
+                        in_flight
+                            .updated_assets
+                            .extend(balances.iter().map(|balance| balance.asset.clone()));
                         None
                     }
                     UserEvent::StreamStatus(status) => {
@@ -1261,6 +1271,30 @@ mod tests {
         state.finish_sync(token, &snapshot, None);
         assert!(!state.is_pair_synced("eth_jpy"));
         assert!(state.open_order(OrderId(43)).is_none());
+    }
+
+    #[test]
+    fn balance_replacement_invalidates_other_pairs_using_the_updated_asset() {
+        let mut state = AccountState::new();
+        let snapshot = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("btc", "1", "0", "1")],
+            query: None,
+        };
+        state.apply_snapshot("btc_jpy", &snapshot, None);
+        state.apply_snapshot("trx_jpy", &snapshot, None);
+        assert!(state.is_pair_synced("btc_jpy"));
+
+        let token = state.begin_sync("eth_jpy");
+        state.apply_user_event(
+            &UserEvent::BalanceUpdated(vec![sample_balance("btc", "2", "0", "2")]),
+            None,
+        );
+        state.finish_sync(token, &snapshot, None);
+
+        assert!(state.is_pair_synced("eth_jpy"));
+        assert!(state.is_pair_synced("trx_jpy"));
+        assert!(!state.is_pair_synced("btc_jpy"));
     }
 
     #[test]
