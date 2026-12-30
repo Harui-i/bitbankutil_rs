@@ -2,7 +2,9 @@ use std::{future::Future, pin::Pin};
 
 use crate::{
     bitbank_private::{BitbankPrivateApiClient, CancelOrdersError, InvalidCancelOrderCount},
-    bitbank_structs::{BitbankActiveOrdersResponse, BitbankAssetsData},
+    bitbank_structs::{
+        BitbankActiveOrdersResponse, BitbankAssetsData, BitbankChannelAndTokenResponse,
+    },
     market_event::MarketEvent,
     order_domain::{
         BalanceSnapshot, DesiredLimitOrder, OpenOrder, OrderId, OrderType, ParseOrderError,
@@ -169,6 +171,18 @@ pub trait TradingVenue: Clone + Send + Sync + 'static {
         &self,
     ) -> Option<crate::bitbank_private_stream::PrivateStreamSource> {
         None
+    }
+
+    /// Private Stream の接続・トークン更新に使う認証情報を取得する。
+    ///
+    /// レート制限や共有 QUERY 予算を管理するラッパーは、このメソッドで予算を確保してから
+    /// 内側の venue へ委譲する。[`Self::bitbank_private_stream_source`] が返す
+    /// [`crate::bitbank_private_stream::PrivateStreamSource`] に
+    /// [`crate::bitbank_private_stream::PrivateStreamSource::with_trading_venue`] を適用すると、
+    /// Private Stream は認証情報をこのメソッド経由で取得する。
+    /// 対応しない venue は [`TradingVenueError::Unavailable`] を返す。
+    fn private_stream_credentials(&self) -> TradingVenueFuture<'_, BitbankChannelAndTokenResponse> {
+        Box::pin(async { Err(TradingVenueError::Unavailable) })
     }
 
     fn recorder(&self) -> Option<crate::execution_recording::ExecutionRecorder> {
@@ -353,11 +367,23 @@ impl TradingVenue for BitbankTradingVenue {
     fn bitbank_private_stream_source(
         &self,
     ) -> Option<crate::bitbank_private_stream::PrivateStreamSource> {
-        self.execution_access
-            .then(|| crate::bitbank_private_stream::PrivateStreamSource {
-                private_api: self.api_client.clone(),
-                pubnub_endpoint: self.private_stream_endpoint.clone(),
-            })
+        self.execution_access.then(|| {
+            crate::bitbank_private_stream::PrivateStreamSource::from_client(
+                self.api_client.clone(),
+                self.private_stream_endpoint.clone(),
+            )
+        })
+    }
+    fn private_stream_credentials(&self) -> TradingVenueFuture<'_, BitbankChannelAndTokenResponse> {
+        Box::pin(async move {
+            if !self.execution_access {
+                return Err(TradingVenueError::Unavailable);
+            }
+            self.api_client
+                .get_channel_and_token()
+                .await
+                .map_err(TradingVenueError::Bitbank)
+        })
     }
     fn recorder(&self) -> Option<crate::execution_recording::ExecutionRecorder> {
         self.recorder.clone()

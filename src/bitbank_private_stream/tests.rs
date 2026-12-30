@@ -303,6 +303,101 @@ async fn stops_handshake_after_auth_refresh_budget_is_exhausted() {
     pubnub_server.join().unwrap();
 }
 
+#[tokio::test]
+async fn routes_private_stream_credentials_through_trading_venue() {
+    use crate::bitbank_structs::BitbankChannelAndTokenResponse;
+    use crate::order_domain::OrderId;
+    use crate::trading_venue::{
+        AccountSnapshot, BitbankTradingVenue, CancelOrdersResult, PlacedOrder, PlacementRequest,
+        TradingVenue, TradingVenueFuture,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct CredentialVenue {
+        inner: BitbankTradingVenue,
+        credential_calls: Arc<AtomicUsize>,
+    }
+
+    impl TradingVenue for CredentialVenue {
+        fn account_snapshot<'a>(
+            &'a self,
+            pair: &'a str,
+        ) -> TradingVenueFuture<'a, AccountSnapshot> {
+            self.inner.account_snapshot(pair)
+        }
+        fn place_order(&self, request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder> {
+            self.inner.place_order(request)
+        }
+        fn cancel_orders<'a>(
+            &'a self,
+            pair: &'a str,
+            order_ids: Vec<OrderId>,
+        ) -> TradingVenueFuture<'a, CancelOrdersResult> {
+            self.inner.cancel_orders(pair, order_ids)
+        }
+        fn private_stream_credentials(
+            &self,
+        ) -> TradingVenueFuture<'_, BitbankChannelAndTokenResponse> {
+            self.credential_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.private_stream_credentials()
+        }
+        fn bitbank_private_stream_source(&self) -> Option<PrivateStreamSource> {
+            self.inner
+                .bitbank_private_stream_source()
+                .map(|source| source.with_trading_venue(self.clone()))
+        }
+    }
+
+    let (private_api, auth_server) = serve([("GET /v1/user/subscribe HTTP/1.1", None, AUTH_FIRST)]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let pubnub_server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("GET /v2/subscribe/"), "{line}");
+        for line in reader.by_ref().lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"t":{"t":"12345","r":7},"m":[]}"#;
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let credential_calls = Arc::new(AtomicUsize::new(0));
+    let venue = CredentialVenue {
+        inner: BitbankTradingVenue::new(private_api).with_private_stream_endpoint(endpoint),
+        credential_calls: credential_calls.clone(),
+    };
+    let source = venue.bitbank_private_stream_source().unwrap();
+    let stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        BitbankPrivateStream::connect_source(&source),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    stream.close();
+    auth_server.join().unwrap();
+    pubnub_server.join().unwrap();
+
+    assert_eq!(credential_calls.load(Ordering::SeqCst), 1);
+}
+
 #[cfg(feature = "live-private-api")]
 #[tokio::test]
 async fn live_private_stream_subscribe() {

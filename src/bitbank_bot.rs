@@ -3217,6 +3217,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bot_runner_bounds_replay_retries_when_ambiguous_events_continue() {
+        use crate::account_state::AccountStateHandle;
+        use crate::order_domain::{BalanceSnapshot, OrderId};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::UserStreamStatus;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct AmbiguousSecondPairVenue {
+            calls: Arc<Mutex<Vec<String>>>,
+            account_state: Arc<Mutex<Option<AccountStateHandle>>>,
+        }
+
+        impl TradingVenue for AmbiguousSecondPairVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let pair = pair.to_owned();
+                self.calls.lock().unwrap().push(pair.clone());
+                let account_state = self.account_state.lock().unwrap().clone();
+                Box::pin(async move {
+                    if pair == "eth_jpy"
+                        && let Some(handle) = account_state
+                    {
+                        // スナップショット取得中の残高更新により、この同期は曖昧になる。
+                        handle.apply_user_event(
+                            &UserEvent::BalanceUpdated(vec![BalanceSnapshot {
+                                asset: "jpy".into(),
+                                free_amount: literal("500"),
+                                locked_amount: literal("0"),
+                                onhand_amount: literal("500"),
+                            }]),
+                            Some(20),
+                        );
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<AmbiguousSecondPairVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, AmbiguousSecondPairVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let holder = Arc::new(Mutex::new(None));
+        let venue = AmbiguousSecondPairVenue {
+            calls: calls.clone(),
+            account_state: holder.clone(),
+        };
+        let mut runner = BotRunner::new(Noop, venue)
+            .with_auto_account_sync(vec!["btc_jpy".into(), "eth_jpy".into()]);
+        *holder.lock().unwrap() = Some(runner.account_state().clone());
+
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Connected)),
+            )
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|pair| pair.as_str() == "btc_jpy")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|pair| pair.as_str() == "eth_jpy")
+                .count(),
+            12
+        );
+        assert!(!runner.account_state().is_synced());
+    }
+
+    #[tokio::test]
     async fn bot_runner_reconciles_queued_user_events_before_auto_sync_completes() {
         use crate::order_domain::{BalanceSnapshot, OpenOrder, OrderId, OrderType};
         use crate::trading_venue::{
@@ -3563,6 +3679,23 @@ fn is_retryable_auto_sync_error(error: &crate::trading_venue::TradingVenueError)
     }
 }
 
+/// 再接続・欠落通知で同期済みペアが失効し、走査を先頭からやり直す必要があるか。
+///
+/// 曖昧な in-flight イベントによる `Unsynced` は現在のペアだけを再試行すればよく、
+/// 再同期トリガーによる `NeedsResync` と区別する。
+fn auto_sync_sweep_needs_restart(
+    account_state: &crate::account_state::AccountStateHandle,
+    pairs: &[String],
+    pair_index: usize,
+) -> bool {
+    matches!(
+        account_state.sync_state(),
+        crate::account_state::AccountSyncState::NeedsResync { .. }
+    ) && pairs[..pair_index]
+        .iter()
+        .any(|pair| !account_state.is_pair_synced(pair))
+}
+
 pub struct BotRunner<S: BotStrategy<V>, V: TradingVenue> {
     strategy: Option<S>,
     active: Option<ActiveHandler<S, V>>,
@@ -3765,13 +3898,8 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                         loop {
                             // 再接続・欠落通知は同期済みペアを失効させる。後続ペアの
                             // 再試行を続ける前に、失効した先行ペアから走査をやり直す。
-                            if pairs[..pair_index]
-                                .iter()
-                                .any(|pair| !account_state.is_pair_synced(pair))
-                            {
+                            if auto_sync_sweep_needs_restart(&account_state, &pairs, pair_index) {
                                 pair_index = 0;
-                                retry_delay = INITIAL_RETRY_DELAY;
-                                replay_retry_rounds = 0;
                             }
                             let mut retry = false;
                             'pairs: while pair_index < pairs.len() {
@@ -3877,13 +4005,8 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                             }
                             // 対象ペアの照会中に再接続・欠落通知が届いた場合は、
                             // バックオフを待たずに失効した先行ペアへ戻る。
-                            if pairs[..pair_index]
-                                .iter()
-                                .any(|pair| !account_state.is_pair_synced(pair))
-                            {
+                            if auto_sync_sweep_needs_restart(&account_state, &pairs, pair_index) {
                                 pair_index = 0;
-                                retry_delay = INITIAL_RETRY_DELAY;
-                                replay_retry_rounds = 0;
                                 continue;
                             }
                             if replay {
