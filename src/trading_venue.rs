@@ -176,6 +176,22 @@ pub trait TradingVenue: Clone + Send + Sync + 'static {
     }
     fn account_snapshot<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, AccountSnapshot>;
 
+    /// キャッシュ同期用にスナップショットを取得する。
+    ///
+    /// レート制限などの送信前待機がある実装では、枠を確保してから最初の REST 照会を
+    /// 開始する直前に `begin_sync` を一度呼ぶ。既定実装は [`Self::account_snapshot`] の
+    /// 呼び出し前に通知のバッファリングを開始する。
+    fn account_snapshot_for_sync<'a>(
+        &'a self,
+        pair: &'a str,
+        begin_sync: impl FnOnce() + Send + 'a,
+    ) -> TradingVenueFuture<'a, AccountSnapshot> {
+        Box::pin(async move {
+            begin_sync();
+            self.account_snapshot(pair).await
+        })
+    }
+
     fn place_order(&self, request: PlacementRequest) -> TradingVenueFuture<'_, PlacedOrder>;
 
     /// 1〜30件の取消を要求し、確認できた注文別のステータスを返す。
