@@ -1,5 +1,21 @@
 # 変更履歴
 
+## 0.16.0
+
+### 互換性に影響する変更
+
+- スナップショット同期中に共有クォート資産の `BalanceUpdated` だけが届いた場合、対象ペアの同期状態を失効させず、その資産を `balances_needing_revalidation()` に記録するようになりました。クォート資産の残高を厳密に確認する必要がある場合は、`balances_needing_revalidation()` を確認し、`refresh_balances()` で残高だけを再確認するか、対象ペアを再同期してください。
+
+### 追加
+
+- `AccountState::balances_needing_revalidation()` と `AccountStateHandle::balances_needing_revalidation()` を追加しました。スナップショットとの鮮度順序を確認できず、残高の再確認が必要な資産一覧を返します。
+- `AccountStateHandle::refresh_balances()` を追加しました。`TradingVenue::balances()` だけを呼び出して残高キャッシュを更新し、注文キャッシュとペアの同期状態は変更しません。要求中に届いた `BalanceUpdated` の資産は再確認待ちとして残ります。
+
+### 修正
+
+- 共有クォート資産の `BalanceUpdated` がスナップショット同期中に届いても、対象ペアの注文・ベース資産の同期状態を失効させないようにしました。REST スナップショットの残高を採用しつつ、鮮度を確認できない資産を再確認待ちとして記録します。
+- 自動口座同期のバックオフ再試行で、待機中に別経路の `ensure_synced()` で同期済みになったペアの `account_snapshot` を再取得しないようにしました。
+
 ## 0.15.0
 
 ### 追加
