@@ -152,10 +152,58 @@ struct LiveUserEventObserver {
     wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
+impl LiveUserEventObserver {
+    fn apply(&self, user_event: &UserEvent, received_at_ms: i64) {
+        self.account_state
+            .apply_user_event(user_event, Some(received_at_ms));
+        if self.auto_sync_enabled
+            && matches!(
+                user_event,
+                UserEvent::StreamStatus(
+                    crate::user_event::UserStreamStatus::Connected
+                        | crate::user_event::UserStreamStatus::Reconnected { .. }
+                        | crate::user_event::UserStreamStatus::EventDropped { .. }
+                )
+            )
+        {
+            self.auto_sync_trigger
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.wake.notify_one();
+        }
+    }
+}
+
+type LiveInput<C> = (i64, BotEvent<C>, tracing::Span);
+
+struct PrivateEventSender<C> {
+    tx: mpsc::UnboundedSender<LiveInput<C>>,
+    observer: LiveUserEventObserver,
+}
+
+impl<C> PrivateEventSender<C> {
+    fn send(&self, event: UserEvent) -> Result<(), ()> {
+        self.send_at(crate::execution_recording::timestamp_ms() as i64, event)
+    }
+
+    fn send_at(&self, received_at_ms: i64, event: UserEvent) -> Result<(), ()> {
+        if self.tx.is_closed() {
+            return Err(());
+        }
+        self.observer.apply(&event, received_at_ms);
+        self.tx
+            .send((
+                received_at_ms,
+                BotEvent::User(event),
+                tracing::Span::current(),
+            ))
+            .map_err(|_| ())
+    }
+}
+
 /// 送信開始時のローカル時刻を保持する入力窓口。
 /// 遅延Paperでは外部入力もこの時刻まで戦略へ公開しない。
 pub struct BotEventSender<C> {
-    tx: mpsc::Sender<(i64, BotEvent<C>, tracing::Span)>,
+    tx: mpsc::Sender<LiveInput<C>>,
     user_observer: Option<LiveUserEventObserver>,
 }
 impl<C> Clone for BotEventSender<C> {
@@ -183,24 +231,7 @@ impl<C> BotEventSender<C> {
         if !self.tx.is_closed()
             && let (Some(observer), BotEvent::User(user_event)) = (&self.user_observer, &event)
         {
-            observer
-                .account_state
-                .apply_user_event(user_event, Some(received_at_ms));
-            if observer.auto_sync_enabled
-                && matches!(
-                    user_event,
-                    UserEvent::StreamStatus(
-                        crate::user_event::UserStreamStatus::Connected
-                            | crate::user_event::UserStreamStatus::Reconnected { .. }
-                            | crate::user_event::UserStreamStatus::EventDropped { .. }
-                    )
-                )
-            {
-                observer
-                    .auto_sync_trigger
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                observer.wake.notify_one();
-            }
+            observer.apply(user_event, received_at_ms);
         }
         self.tx
             .send((received_at_ms, event, tracing::Span::current()))
@@ -264,6 +295,7 @@ fn spawn_bot_actor<S, V>(
     buffer: usize,
     account_state_config: crate::account_state::AccountStateConfig,
     auto_sync_pairs: Vec<String>,
+    mut private_rx: mpsc::UnboundedReceiver<LiveInput<S::CustomEvent>>,
 ) -> BotHandle<S::CustomEvent>
 where
     V: TradingVenue,
@@ -304,8 +336,18 @@ where
             }
             select! {
                 biased;
-                _ = &mut shutdown_rx, if !stopping => { stopping = true; event_rx.close(); }
-                maybe_event = event_rx.recv(), if !runner.handler_pending() || runner.venue().has_pending_operations() => {
+                _ = &mut shutdown_rx, if !stopping => {
+                    stopping = true;
+                    event_rx.close();
+                    private_rx.close();
+                }
+                maybe_event = async {
+                    select! {
+                        Some(event) = private_rx.recv() => Some(event),
+                        Some(event) = event_rx.recv() => Some(event),
+                        else => None,
+                    }
+                }, if !runner.handler_pending() || runner.venue().has_pending_operations() => {
                     let Some((received, event, source_span)) = maybe_event else {
                         // 将来の市場入力がなければwatermark待ちを完了できない。
                         // 送信済み操作はvenueに残し、shutdownを無期限に待たせない。
@@ -624,7 +666,7 @@ async fn run_bitbank_pair_feed<E>(
 
 async fn run_bitbank_private_feed<E>(
     source: crate::bitbank_private_stream::PrivateStreamSource,
-    event_tx: BotEventSender<E>,
+    event_tx: PrivateEventSender<E>,
 ) where
     E: Send + 'static,
 {
@@ -670,11 +712,7 @@ async fn run_bitbank_private_feed<E>(
                     tracing::info!(event = "private_stream_state", state = "connected");
                     UserStreamStatus::Connected
                 };
-                if event_tx
-                    .send(BotEvent::User(UserEvent::StreamStatus(status)))
-                    .await
-                    .is_err()
-                {
+                if event_tx.send(UserEvent::StreamStatus(status)).is_err() {
                     tracing::debug!(
                         event = "private_stream_stopped",
                         reason = "downstream_closed"
@@ -701,12 +739,9 @@ async fn run_bitbank_private_feed<E>(
                 if disconnected_reason.is_none() {
                     disconnected_reason = Some(UserStreamResyncReason::TransportError);
                     if event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Disconnected {
-                                reason: UserStreamResyncReason::TransportError,
-                            },
-                        )))
-                        .await
+                        .send(UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                            reason: UserStreamResyncReason::TransportError,
+                        }))
                         .is_err()
                     {
                         tracing::debug!(
@@ -739,11 +774,9 @@ async fn run_bitbank_private_feed<E>(
                     exchange_code = error.exchange_code(),
                     action = "stop_private_stream"
                 );
-                let _ = event_tx
-                    .send(BotEvent::User(UserEvent::StreamStatus(
-                        UserStreamStatus::Terminated { reason },
-                    )))
-                    .await;
+                let _ = event_tx.send(UserEvent::StreamStatus(UserStreamStatus::Terminated {
+                    reason,
+                }));
                 break 'connect;
             }
         };
@@ -760,10 +793,9 @@ async fn run_bitbank_private_feed<E>(
             let update = stream
                 .next_update(async |reason| {
                     event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Disconnected { reason },
-                        )))
-                        .await
+                        .send(UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                            reason,
+                        }))
                         .is_ok()
                 })
                 .await;
@@ -776,10 +808,9 @@ async fn run_bitbank_private_feed<E>(
                         action = "recommend_rest_resync"
                     );
                     if event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Reconnected { reason },
-                        )))
-                        .await
+                        .send(UserEvent::StreamStatus(UserStreamStatus::Reconnected {
+                            reason,
+                        }))
                         .is_err()
                     {
                         tracing::debug!(
@@ -801,11 +832,7 @@ async fn run_bitbank_private_feed<E>(
                                     failure_count
                                 );
                             }
-                            if event_tx
-                                .send_at(received, BotEvent::User(user_event))
-                                .await
-                                .is_err()
-                            {
+                            if event_tx.send_at(received, user_event).is_err() {
                                 tracing::debug!(
                                     event = "private_stream_stopped",
                                     reason = "downstream_closed"
@@ -832,13 +859,10 @@ async fn run_bitbank_private_feed<E>(
                             if event_tx
                                 .send_at(
                                     received,
-                                    BotEvent::User(UserEvent::StreamStatus(
-                                        UserStreamStatus::EventDropped {
-                                            reason: UserStreamResyncReason::ConversionFailed,
-                                        },
-                                    )),
+                                    UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                                        reason: UserStreamResyncReason::ConversionFailed,
+                                    }),
                                 )
-                                .await
                                 .is_err()
                             {
                                 tracing::debug!(
@@ -862,12 +886,9 @@ async fn run_bitbank_private_feed<E>(
                         );
                     }
                     if event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::EventDropped {
-                                reason: UserStreamResyncReason::DecodeFailed,
-                            },
-                        )))
-                        .await
+                        .send(UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                            reason: UserStreamResyncReason::DecodeFailed,
+                        }))
                         .is_err()
                     {
                         tracing::debug!(
@@ -891,12 +912,9 @@ async fn run_bitbank_private_feed<E>(
                     stream.close();
                     disconnected_reason = Some(UserStreamResyncReason::DecodeFailed);
                     if event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::EventDropped {
-                                reason: UserStreamResyncReason::DecodeFailed,
-                            },
-                        )))
-                        .await
+                        .send(UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                            reason: UserStreamResyncReason::DecodeFailed,
+                        }))
                         .is_err()
                     {
                         tracing::debug!(
@@ -926,12 +944,9 @@ async fn run_bitbank_private_feed<E>(
                     stream.close();
                     disconnected_reason = Some(UserStreamResyncReason::TransportError);
                     if event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Disconnected {
-                                reason: UserStreamResyncReason::TransportError,
-                            },
-                        )))
-                        .await
+                        .send(UserEvent::StreamStatus(UserStreamStatus::Disconnected {
+                            reason: UserStreamResyncReason::TransportError,
+                        }))
                         .is_err()
                     {
                         tracing::debug!(
@@ -964,11 +979,9 @@ async fn run_bitbank_private_feed<E>(
                         action = "stop_private_stream"
                     );
                     stream.close();
-                    let _ = event_tx
-                        .send(BotEvent::User(UserEvent::StreamStatus(
-                            UserStreamStatus::Terminated { reason },
-                        )))
-                        .await;
+                    let _ = event_tx.send(UserEvent::StreamStatus(UserStreamStatus::Terminated {
+                        reason,
+                    }));
                     break 'connect;
                 }
             }
@@ -1170,6 +1183,7 @@ where
             None if self.auto_account_sync => self.pairs.clone(),
             None => Vec::new(),
         };
+        let (private_tx, private_rx) = mpsc::unbounded_channel();
         let actor = if simulation {
             spawn_simulation_actor(
                 self.strategy,
@@ -1187,14 +1201,19 @@ where
                 self.buffer_size,
                 self.account_state_config,
                 auto_sync_pairs,
+                private_rx,
             )
         };
         let event_tx = actor.event_sender();
         let mut feed_handles = Vec::new();
 
         let private_feed_handle = private_stream_source.map(|source| {
+            let private_events = PrivateEventSender {
+                tx: private_tx,
+                observer: event_tx.user_observer.clone().expect("live event observer"),
+            };
             tokio::spawn(
-                run_bitbank_private_feed(source, event_tx.clone())
+                run_bitbank_private_feed(source, private_events)
                     .in_current_span()
                     .with_current_subscriber(),
             )
@@ -1271,6 +1290,9 @@ impl<E: Send + 'static> BitbankBotRuntime<E> {
     }
 
     /// ランタイムが更新しているローカル口座・注文状態キャッシュを返す。
+    /// live trading の Private Stream は戦略ハンドラが待機中でもキャッシュを更新する。
+    /// 戦略に未配送の Private Stream 通知は件数制限なしで保持する。
+    /// 更新の待機には [`crate::account_state::AccountStateHandle::subscribe_revision`] を使う。
     pub fn account_state(&self) -> &crate::account_state::AccountStateHandle {
         self.bot_handle
             .as_ref()
@@ -1892,9 +1914,13 @@ mod tests {
             time::Duration,
         };
 
-        struct UserCollector(mpsc::UnboundedSender<UserEvent>);
+        struct UserCollector {
+            events: mpsc::UnboundedSender<UserEvent>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
         impl BotStrategy<BitbankTradingVenue> for UserCollector {
-            type CustomEvent = Infallible;
+            type CustomEvent = ();
             type Error = String;
             async fn handle_event(
                 &mut self,
@@ -1904,8 +1930,15 @@ mod tests {
                 // 戦略用の view からは Private Stream を再有効化・直接参照できない。
                 assert!(!ctx.venue().user_events_enabled());
                 assert!(ctx.venue().bitbank_private_stream_source().is_none());
-                if let BotEvent::User(user_event) = event {
-                    let _ = self.0.send(user_event);
+                match event {
+                    BotEvent::Custom(()) => {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    BotEvent::User(event) => {
+                        self.events.send(event).unwrap();
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -1920,6 +1953,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint =
             reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (allow_batch, before_batch) = std::sync::mpsc::channel();
         let (allow_auth_error, before_auth_error) = std::sync::mpsc::channel();
         let (allow_recovery, before_recovery) = std::sync::mpsc::channel();
         let pubnub_server = std::thread::spawn(move || {
@@ -1958,6 +1992,7 @@ mod tests {
                     }
                 }
                 match index {
+                    1 => before_batch.recv_timeout(Duration::from_secs(5)).unwrap(),
                     2 => before_auth_error
                         .recv_timeout(Duration::from_secs(5))
                         .unwrap(),
@@ -1986,11 +2021,56 @@ mod tests {
         let _guard = tracing::subscriber::set_default(capture.subscriber());
         let venue = BitbankTradingVenue::new(private_api).with_private_stream_endpoint(endpoint);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let runtime = BitbankBotBuilder::new(UserCollector(tx), venue)
-            .with_user_events()
-            .spawn();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let runtime = BitbankBotBuilder::new(
+            UserCollector {
+                events: tx,
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+            venue,
+        )
+        .buffer_size(1)
+        .with_user_events()
+        .spawn();
 
-        let mut received = Vec::new();
+        let mut received = vec![
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        let state = runtime.account_state();
+        let sender = runtime.event_sender();
+        sender.send(BotEvent::Custom(())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        sender
+            .send(BotEvent::Market(MarketEvent::Transactions {
+                pair: "btc_jpy".into(),
+                transactions: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sender.tx.capacity(), 0);
+
+        let mut revisions = state.subscribe_revision();
+        allow_batch.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                revisions.changed().await.unwrap();
+                if state.open_order(OrderId(7)).is_some() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        release.notify_one();
+
         tokio::time::timeout(Duration::from_secs(10), async {
             while received.len() < 4 {
                 received.push(rx.recv().await.unwrap());
@@ -1999,7 +2079,6 @@ mod tests {
         .await
         .unwrap();
 
-        let state = runtime.account_state();
         let snapshot = crate::trading_venue::AccountSnapshot {
             open_orders: Vec::new(),
             balances: Vec::new(),

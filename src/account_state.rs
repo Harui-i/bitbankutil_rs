@@ -742,6 +742,7 @@ fn status_reason(status: &UserStreamStatus) -> Option<UserStreamResyncReason> {
 pub struct AccountStateHandle {
     inner: Arc<RwLock<AccountState>>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
+    revisions: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for AccountStateHandle {
@@ -789,6 +790,7 @@ impl AccountStateHandle {
         Self {
             inner: Arc::new(RwLock::new(AccountState::with_config(config))),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            revisions: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -800,7 +802,13 @@ impl AccountStateHandle {
 
     fn write<R>(&self, f: impl FnOnce(&mut AccountState) -> R) -> R {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        let previous = guard.revision();
+        let result = f(&mut guard);
+        let revision = guard.revision();
+        if revision != previous {
+            self.revisions.send_replace(revision);
+        }
+        result
     }
 
     /// 現在の [`AccountState`] のクローンを返す。
@@ -881,6 +889,14 @@ impl AccountStateHandle {
 
     pub fn revision(&self) -> u64 {
         self.read(AccountState::revision)
+    }
+
+    /// 現在のリビジョンを購読し、その後の更新を `changed().await` で待つ。
+    ///
+    /// 複数の更新は最新のリビジョンに集約される。状態を読む前に
+    /// `borrow_and_update()` の値をコピーし、借用を解放すること。
+    pub fn subscribe_revision(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revisions.subscribe()
     }
 
     pub fn to_account_snapshot(&self, pair: &str) -> AccountSnapshot {
