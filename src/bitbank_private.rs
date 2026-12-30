@@ -1268,6 +1268,38 @@ mod recording_tests {
     }
 
     #[tokio::test]
+    async fn balances_is_one_operation_and_only_gets_assets() {
+        let body = r#"{"success":1,"data":{"assets":[{
+            "asset":"jpy","free_amount":"42","locked_amount":"8","onhand_amount":"50",
+            "amount_precision":0,"withdrawing_amount":"0","withdrawal_fee":null,
+            "stop_deposit":false,"stop_withdrawal":false,"collateral_ratio":"1"
+        }]}}"#;
+        let (client, memory, recorder, server) = client(vec![Some((200, body))], 1);
+        let venue = BitbankTradingVenue::new(client).with_recorder(recorder.clone());
+        let balances = venue.balances().await.unwrap();
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].asset, "jpy");
+        assert_eq!(balances[0].free_amount, crate::book_units::literal("42"));
+        server.join().unwrap();
+
+        let records = read_records(&memory.0.lock().unwrap()[..]).unwrap();
+        let calls: Vec<_> = records
+            .iter()
+            .filter(|r| r.kind == "http_finished")
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].data["method"], "GET");
+        assert_eq!(calls[0].data["endpoint"], "/user/assets");
+        let operation = records
+            .iter()
+            .find(|r| r.kind == "operation_finished")
+            .unwrap();
+        assert_eq!(operation.data["operation"], "balances");
+        assert_eq!(operation.data["result"], serde_json::json!(balances));
+        assert_eq!(calls[0].operation_id, operation.operation_id);
+    }
+
+    #[tokio::test]
     async fn snapshot_is_one_operation_two_http_calls() {
         // 同じ応答を並行する両方のエンドポイント要求に返す。
         let body = r#"{"success":1,"data":{"orders":[],"assets":[]}}"#;

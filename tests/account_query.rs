@@ -103,6 +103,38 @@ async fn poll_once<T>(
 }
 
 #[tokio::test]
+async fn balances_schedules_only_the_balance_query_and_records_the_result() {
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("balances-test", serde_json::json!({}), records.clone());
+    let venue = venue(PaperClock::Replay { now_ms: 900 }, 0, Some(recorder));
+    venue.advance_replay_time(1000).unwrap();
+    let mut balances = Box::pin(venue.balances());
+    assert!(poll_once(balances.as_mut()).await.is_pending());
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["kind"], "balances_query");
+    assert_eq!(pending[0]["sample_at_ms"], 1040);
+    assert_eq!(pending[0]["response_at_ms"], 1080);
+    venue.process_internal_events(1040).unwrap();
+    assert!(poll_once(balances.as_mut()).await.is_pending());
+    venue.process_internal_events(1080).unwrap();
+    let balances = balances.await.unwrap();
+    let btc = balances
+        .iter()
+        .find(|balance| balance.asset == "btc")
+        .unwrap();
+    assert_eq!(btc.onhand_amount, literal("3"));
+    assert_eq!(btc.locked_amount, literal("1"));
+
+    let records = records.0.lock().unwrap();
+    let operation = records
+        .iter()
+        .find(|r| r.kind == "operation_finished" && r.data["operation"] == "balances")
+        .unwrap();
+    assert_eq!(operation.data["result"], serde_json::json!(balances));
+}
+
+#[tokio::test]
 async fn individual_samples_are_frozen_and_old_query_cannot_overwrite_new_notifications() {
     for delta in [-100, 0, 100] {
         let v = venue(
