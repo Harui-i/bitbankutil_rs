@@ -1,5 +1,17 @@
 # 変更履歴
 
+## 0.17.0
+
+### 追加
+
+- `TradingVenue::open_orders(pair)` を追加しました。指定ペアのアクティブ注文だけを `Vec<OpenOrder>` として返します。live trading では `GET /user/spot/active_orders` の 1 GET のみを使用し、残高照会（`GET /user/assets`）は発行しません。paper trading と backtest では注文一覧照会用の遅延で内部状態を採取します。実行記録には `open_orders` 操作として保存されます。対応しない venue の既定実装は `TradingVenueError::Unavailable` を返します。
+- `AccountState::is_order_invalidated()` と `AccountState::is_order_terminated()`、および `AccountStateHandle` の同名メソッドを追加しました。`UserEvent::OrderInvalidated` の受信後に、注文が無効化・終端到達したかを照会できます。
+
+### 修正
+
+- Private Stream の `UserEvent::OrderInvalidated` で通知された注文 ID を記録し、詳細付きの終端通知（`CANCELED_*` / `FULLY_FILLED`）が届かない場合でも終端到達を確認できるようにしました。スナップショット同期中の `OrderInvalidated` も同期完了時に適用して記録します。保持件数は `AccountStateConfig::max_recent_closed_orders` に従い、上限を超えると古い ID から忘れます（`0` の場合は保持しません）。
+- `OrderInvalidated` 後に遅着した `OrderNew` や非終端の `OrderUpdated` で、無効化済みの注文がオープン注文へ復活しないようにしました。後から詳細付きの終端通知が届いた場合は `closed_order()` に記録されます。
+
 ## 0.16.0
 
 ### 互換性に影響する変更
