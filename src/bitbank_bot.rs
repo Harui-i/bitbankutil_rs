@@ -2737,6 +2737,9 @@ mod tests {
                 Ok(snap_initial),
                 Ok(snap_resynced),
                 Err(()),
+                Err(()),
+                Err(()),
+                Err(()),
             ])),
         };
 
@@ -2804,7 +2807,8 @@ mod tests {
         assert!(runner.account_state().open_order(OrderId(7)).is_none());
         assert!(runner.account_state().open_order(OrderId(42)).is_some());
 
-        // 4. EventDropped triggers resync; if sync fails, bot continues with NeedsResync
+        // 4. EventDropped triggers resync. replayでは実時間待機なしの有限回再試行後に
+        //    未同期状態を維持して継続する。
         runner
             .process(
                 40,
@@ -2815,7 +2819,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert_eq!(
             runner.account_state().sync_state(),
             AccountSyncState::NeedsResync {
@@ -3007,6 +3011,325 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(runner.account_state().is_pair_synced("btc_jpy"));
+    }
+
+    #[tokio::test]
+    async fn bot_runner_retries_auto_sync_after_transient_error_while_stream_is_connected() {
+        use crate::order_domain::{BalanceSnapshot, OrderId};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::UserStreamStatus;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct TransientOnceVenue(Arc<AtomicUsize>);
+
+        impl TradingVenue for TransientOnceVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let call = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        return Err(TradingVenueError::Unavailable);
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<TransientOnceVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, TransientOnceVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runner = BotRunner::new(Noop, TransientOnceVenue(calls.clone()))
+            .with_auto_account_sync(vec!["btc_jpy".into()]);
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Connected)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+    }
+
+    #[tokio::test]
+    async fn bot_runner_resyncs_earlier_pairs_after_a_new_resync_trigger_during_retries() {
+        use crate::account_state::AccountStateHandle;
+        use crate::order_domain::{BalanceSnapshot, OrderId};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::{UserStreamResyncReason, UserStreamStatus};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct MultiPairVenue {
+            calls: Arc<Mutex<Vec<String>>>,
+            dropped_once: Arc<AtomicBool>,
+            account_state: Arc<Mutex<Option<AccountStateHandle>>>,
+        }
+
+        impl TradingVenue for MultiPairVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let pair = pair.to_owned();
+                self.calls.lock().unwrap().push(pair.clone());
+                let dropped_once = self.dropped_once.clone();
+                let account_state = self.account_state.lock().unwrap().clone();
+                Box::pin(async move {
+                    if pair == "eth_jpy" {
+                        if !dropped_once.swap(true, Ordering::SeqCst)
+                            && let Some(handle) = account_state
+                        {
+                            handle.apply_user_event(
+                                &UserEvent::StreamStatus(UserStreamStatus::EventDropped {
+                                    reason: UserStreamResyncReason::DecodeFailed,
+                                }),
+                                Some(20),
+                            );
+                        }
+                        return Err(TradingVenueError::Unavailable);
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<MultiPairVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, MultiPairVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let holder = Arc::new(Mutex::new(None));
+        let venue = MultiPairVenue {
+            calls: calls.clone(),
+            dropped_once: Arc::new(AtomicBool::new(false)),
+            account_state: holder.clone(),
+        };
+        let mut runner = BotRunner::new(Noop, venue)
+            .with_auto_account_sync(vec!["btc_jpy".into(), "eth_jpy".into()]);
+        *holder.lock().unwrap() = Some(runner.account_state().clone());
+
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Connected)),
+            )
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|pair| pair.as_str() == "btc_jpy")
+                .count(),
+            2
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|pair| pair.as_str() == "eth_jpy")
+                .count(),
+            5
+        );
+        assert!(runner.account_state().is_pair_synced("btc_jpy"));
+        assert!(!runner.account_state().is_pair_synced("eth_jpy"));
+    }
+
+    #[tokio::test]
+    async fn bot_runner_bounds_replay_retries_when_ambiguous_events_continue() {
+        use crate::account_state::AccountStateHandle;
+        use crate::order_domain::{BalanceSnapshot, OrderId};
+        use crate::trading_venue::{
+            AccountSnapshot, PlacedOrder, PlacementRequest, TradingVenueError, TradingVenueFuture,
+        };
+        use crate::user_event::UserStreamStatus;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct AmbiguousSecondPairVenue {
+            calls: Arc<Mutex<Vec<String>>>,
+            account_state: Arc<Mutex<Option<AccountStateHandle>>>,
+        }
+
+        impl TradingVenue for AmbiguousSecondPairVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                let pair = pair.to_owned();
+                self.calls.lock().unwrap().push(pair.clone());
+                let account_state = self.account_state.lock().unwrap().clone();
+                Box::pin(async move {
+                    if pair == "eth_jpy"
+                        && let Some(handle) = account_state
+                    {
+                        // スナップショット取得中の残高更新により、この同期は曖昧になる。
+                        handle.apply_user_event(
+                            &UserEvent::BalanceUpdated(vec![BalanceSnapshot {
+                                asset: "jpy".into(),
+                                free_amount: literal("500"),
+                                locked_amount: literal("0"),
+                                onhand_amount: literal("500"),
+                            }]),
+                            Some(20),
+                        );
+                    }
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![BalanceSnapshot {
+                            asset: "jpy".into(),
+                            free_amount: literal("1000"),
+                            locked_amount: literal("0"),
+                            onhand_amount: literal("1000"),
+                        }],
+                        query: None,
+                    })
+                })
+            }
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        struct Noop;
+        impl BotStrategy<AmbiguousSecondPairVenue> for Noop {
+            type CustomEvent = ();
+            type Error = String;
+            async fn handle_event(
+                &mut self,
+                _: BotEvent<Self::CustomEvent>,
+                _: &BotContext<Self::CustomEvent, AmbiguousSecondPairVenue>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let holder = Arc::new(Mutex::new(None));
+        let venue = AmbiguousSecondPairVenue {
+            calls: calls.clone(),
+            account_state: holder.clone(),
+        };
+        let mut runner = BotRunner::new(Noop, venue)
+            .with_auto_account_sync(vec!["btc_jpy".into(), "eth_jpy".into()]);
+        *holder.lock().unwrap() = Some(runner.account_state().clone());
+
+        runner
+            .process(
+                10,
+                None,
+                BotEvent::User(UserEvent::StreamStatus(UserStreamStatus::Connected)),
+            )
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|pair| pair.as_str() == "btc_jpy")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|pair| pair.as_str() == "eth_jpy")
+                .count(),
+            12
+        );
+        assert!(!runner.account_state().is_synced());
     }
 
     #[tokio::test]
@@ -3327,6 +3650,52 @@ impl std::task::Wake for RunnerWake {
     }
 }
 
+/// 口座スナップショット再取得で回復し得るエラーか。
+///
+/// 認証・入力・レスポンス変換の失敗は同じ要求を繰り返しても回復しないため、
+/// 自動同期のバックオフ再試行の対象に含めない。
+fn is_retryable_auto_sync_error(error: &crate::trading_venue::TradingVenueError) -> bool {
+    use crate::trading_venue::TradingVenueError;
+    use crypto_botters::bitbank::BitbankHandleError as BitbankError;
+
+    match error {
+        TradingVenueError::Unavailable => true,
+        // 通信・HTTP応答の取得失敗は詳細な取引所エラーを持たずに返る。
+        TradingVenueError::Bitbank(None) => true,
+        TradingVenueError::Bitbank(Some(error)) => matches!(
+            error,
+            BitbankError::RequestLimitExceeded(_)
+                | BitbankError::RequestTooFrequent(_)
+                | BitbankError::TimeoutWaitingForResponse(_)
+                | BitbankError::SystemError(_)
+                | BitbankError::SystemMaintenance(_)
+                | BitbankError::ServerIsBusy(_)
+        ),
+        TradingVenueError::Numeric(_)
+        | TradingVenueError::Parse(_)
+        | TradingVenueError::Paper(_)
+        | TradingVenueError::InvalidCancelOrderCount(_)
+        | TradingVenueError::StatePoisoned => false,
+    }
+}
+
+/// 再接続・欠落通知で同期済みペアが失効し、走査を先頭からやり直す必要があるか。
+///
+/// 曖昧な in-flight イベントによる `Unsynced` は現在のペアだけを再試行すればよく、
+/// 再同期トリガーによる `NeedsResync` と区別する。
+fn auto_sync_sweep_needs_restart(
+    account_state: &crate::account_state::AccountStateHandle,
+    pairs: &[String],
+    pair_index: usize,
+) -> bool {
+    matches!(
+        account_state.sync_state(),
+        crate::account_state::AccountSyncState::NeedsResync { .. }
+    ) && pairs[..pair_index]
+        .iter()
+        .any(|pair| !account_state.is_pair_synced(pair))
+}
+
 pub struct BotRunner<S: BotStrategy<V>, V: TradingVenue> {
     strategy: Option<S>,
     active: Option<ActiveHandler<S, V>>,
@@ -3515,61 +3884,161 @@ impl<S: BotStrategy<V>, V: TradingVenue> BotRunner<S, V> {
                 let pairs = self.auto_sync_pairs.clone();
                 self.pending_sync = Some(Box::pin(
                     async move {
-                        'pairs: for pair in pairs {
-                            for attempt in 1..=MAX_AMBIGUOUS_SYNC_ATTEMPTS {
-                                tracing::debug!(
-                                    event = "account_state_sync_started",
-                                    pair = %crate::telemetry::safe(&pair),
-                                    attempt
-                                );
-                                match account_state.sync(&venue, &pair).await {
-                                    Ok(_) if account_state.is_pair_synced(&pair) => {
-                                        tracing::debug!(
-                                            event = "account_state_sync_finished",
-                                            pair = %crate::telemetry::safe(&pair),
-                                            attempt
-                                        );
-                                        continue 'pairs;
-                                    }
-                                    Ok(_) => {
-                                        if attempt < MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                        const INITIAL_RETRY_DELAY: std::time::Duration =
+                            std::time::Duration::from_secs(1);
+                        const MAX_RETRY_DELAY: std::time::Duration =
+                            std::time::Duration::from_secs(30);
+                        // replayは実時間で待てず、永続的な失敗をそのまま無限に再試行すると
+                        // 呼び出し元へ戻れなくなるため、再接続イベントを待つ回数を有限にする。
+                        const MAX_REPLAY_RETRY_ROUNDS: usize = 3;
+
+                        let mut pair_index = 0;
+                        let mut retry_delay = INITIAL_RETRY_DELAY;
+                        let mut replay_retry_rounds = 0;
+                        loop {
+                            // 再接続・欠落通知は同期済みペアを失効させる。後続ペアの
+                            // 再試行を続ける前に、失効した先行ペアから走査をやり直す。
+                            if auto_sync_sweep_needs_restart(&account_state, &pairs, pair_index) {
+                                pair_index = 0;
+                            }
+                            let mut retry = false;
+                            'pairs: while pair_index < pairs.len() {
+                                let pair = &pairs[pair_index];
+                                for attempt in 1..=MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                                    tracing::debug!(
+                                        event = "account_state_sync_started",
+                                        pair = %crate::telemetry::safe(pair),
+                                        attempt
+                                    );
+                                    match account_state.sync(&venue, pair).await {
+                                        Ok(_) if account_state.is_pair_synced(pair) => {
                                             tracing::debug!(
-                                                event = "account_state_sync_retrying",
-                                                pair = %crate::telemetry::safe(&pair),
-                                                attempt,
-                                                max_attempts = MAX_AMBIGUOUS_SYNC_ATTEMPTS,
-                                                reason_code = "ambiguous_in_flight_events"
+                                                event = "account_state_sync_finished",
+                                                pair = %crate::telemetry::safe(pair),
+                                                attempt
                                             );
-                                            if !replay {
-                                                tokio::time::sleep(
-                                                    std::time::Duration::from_millis(
-                                                        50 * attempt as u64,
-                                                    ),
-                                                )
-                                                .await;
-                                            }
-                                            continue;
+                                            pair_index += 1;
+                                            continue 'pairs;
                                         }
-                                        tracing::warn!(
-                                            event = "account_state_sync_failed",
-                                            pair = %crate::telemetry::safe(&pair),
-                                            reason_code = "ambiguous_in_flight_events",
-                                            action = "keep_unsynced"
-                                        );
-                                        break 'pairs;
-                                    }
-                                    Err(err) => {
-                                        let (reason_code, _, _) =
-                                            crate::error_diagnostics::venue(&err);
-                                        tracing::warn!(
-                                            event = "account_state_sync_failed",
-                                            pair = %crate::telemetry::safe(&pair),
-                                            reason_code,
-                                            action = "keep_unsynced"
-                                        );
-                                        break 'pairs;
+                                        Ok(_) => {
+                                            if attempt < MAX_AMBIGUOUS_SYNC_ATTEMPTS {
+                                                tracing::debug!(
+                                                    event = "account_state_sync_retrying",
+                                                    pair = %crate::telemetry::safe(pair),
+                                                    attempt,
+                                                    max_attempts = MAX_AMBIGUOUS_SYNC_ATTEMPTS,
+                                                    reason_code = "ambiguous_in_flight_events"
+                                                );
+                                                if !replay {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(
+                                                            50 * attempt as u64,
+                                                        ),
+                                                    )
+                                                    .await;
+                                                }
+                                                continue;
+                                            }
+                                            let can_retry = account_state.stream_connected()
+                                                && (!replay
+                                                    || replay_retry_rounds
+                                                        < MAX_REPLAY_RETRY_ROUNDS);
+                                            if can_retry {
+                                                tracing::warn!(
+                                                    event = "account_state_sync_failed",
+                                                    pair = %crate::telemetry::safe(pair),
+                                                    reason_code = "ambiguous_in_flight_events",
+                                                    action = "retry_later",
+                                                    retry_delay_ms = if replay {
+                                                        0
+                                                    } else {
+                                                        retry_delay.as_millis() as u64
+                                                    }
+                                                );
+                                            } else {
+                                                tracing::warn!(
+                                                    event = "account_state_sync_failed",
+                                                    pair = %crate::telemetry::safe(pair),
+                                                    reason_code = "ambiguous_in_flight_events",
+                                                    action = "keep_unsynced"
+                                                );
+                                            }
+                                            retry = can_retry;
+                                            break 'pairs;
+                                        }
+                                        Err(err) => {
+                                            let (reason_code, _, _) =
+                                                crate::error_diagnostics::venue(&err);
+                                            let can_retry = is_retryable_auto_sync_error(&err)
+                                                && account_state.stream_connected()
+                                                && (!replay
+                                                    || replay_retry_rounds
+                                                        < MAX_REPLAY_RETRY_ROUNDS);
+                                            if can_retry {
+                                                tracing::warn!(
+                                                    event = "account_state_sync_failed",
+                                                    pair = %crate::telemetry::safe(pair),
+                                                    reason_code,
+                                                    action = "retry_later",
+                                                    retry_delay_ms = if replay {
+                                                        0
+                                                    } else {
+                                                        retry_delay.as_millis() as u64
+                                                    }
+                                                );
+                                            } else {
+                                                tracing::warn!(
+                                                    event = "account_state_sync_failed",
+                                                    pair = %crate::telemetry::safe(pair),
+                                                    reason_code,
+                                                    action = "keep_unsynced"
+                                                );
+                                            }
+                                            retry = can_retry;
+                                            break 'pairs;
+                                        }
                                     }
                                 }
+                            }
+                            if !retry {
+                                return;
+                            }
+                            // 対象ペアの照会中に再接続・欠落通知が届いた場合は、
+                            // バックオフを待たずに失効した先行ペアへ戻る。
+                            if auto_sync_sweep_needs_restart(&account_state, &pairs, pair_index) {
+                                pair_index = 0;
+                                continue;
+                            }
+                            if replay {
+                                replay_retry_rounds += 1;
+                                tokio::task::yield_now().await;
+                            } else {
+                                let mut revisions = account_state.subscribe_revision();
+                                let sleep = tokio::time::sleep(retry_delay);
+                                tokio::pin!(sleep);
+                                let connected = loop {
+                                    tokio::select! {
+                                        _ = &mut sleep => {
+                                            break account_state.stream_connected();
+                                        }
+                                        changed = revisions.changed() => {
+                                            if changed.is_err() {
+                                                break false;
+                                            }
+                                            let _ = revisions.borrow_and_update();
+                                            if !account_state.stream_connected() {
+                                                break false;
+                                            }
+                                        }
+                                    }
+                                };
+                                if !connected {
+                                    return;
+                                }
+                                retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                            }
+                            if !account_state.stream_connected() {
+                                return;
                             }
                         }
                     }
