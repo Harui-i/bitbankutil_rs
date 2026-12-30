@@ -341,7 +341,7 @@ pub enum UserStreamResyncReason {
     DecodeFailed,
     /// 受信した通知をドメイン型へ変換できなかった。
     ConversionFailed,
-    /// 認証失敗または購読情報の取得失敗により継続できなかった。
+    /// 認証失敗または購読情報の取得失敗。
     AuthFailed,
     /// ストリームが終了または閉じられた。
     StreamClosed,
@@ -376,8 +376,10 @@ pub enum UserStreamStatus {
     /// 通知のデコードまたは変換に失敗し、1件以上の通知を破棄した。
     /// ローカル状態を REST API (`account_snapshot`) で照合することを推奨する。
     EventDropped { reason: UserStreamResyncReason },
-    /// ストリームが切断または停止した。
+    /// 一時的に切断し、自動で再試行している。
     Disconnected { reason: UserStreamResyncReason },
+    /// 購読タスクが致命的なエラーで停止し、自動復旧しない。
+    Terminated { reason: UserStreamResyncReason },
 }
 
 impl UserStreamStatus {

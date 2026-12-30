@@ -258,6 +258,51 @@ async fn check_resubscribe(new_channel: bool) {
     pubnub_server.join().unwrap();
 }
 
+#[tokio::test]
+async fn stops_handshake_after_auth_refresh_budget_is_exhausted() {
+    let (private_api, auth_server) = serve([
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_FIRST),
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_REFRESH_SAME),
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_REFRESH_SAME),
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_REFRESH_SAME),
+    ]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let pubnub_server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            for line in reader.by_ref().lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        }
+    });
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        BitbankPrivateStream::connect_to(&private_api, endpoint),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(BitbankPrivateStreamError::HttpStatus(403))
+    ));
+    auth_server.join().unwrap();
+    pubnub_server.join().unwrap();
+}
+
 #[cfg(feature = "live-private-api")]
 #[tokio::test]
 async fn live_private_stream_subscribe() {

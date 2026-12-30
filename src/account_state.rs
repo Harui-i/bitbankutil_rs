@@ -137,6 +137,7 @@ enum StreamConnection {
     NotStarted,
     Connected,
     Disconnected(UserStreamResyncReason),
+    Terminated(UserStreamResyncReason),
 }
 
 /// Private Stream（[`UserEvent`]）と REST [`AccountSnapshot`] から構築されるローカル状態キャッシュ。
@@ -308,6 +309,14 @@ impl AccountState {
         matches!(self.stream_connection, StreamConnection::Connected)
     }
 
+    /// Private Stream が自動復旧を打ち切った場合の停止理由を返す。
+    pub fn stream_termination_reason(&self) -> Option<UserStreamResyncReason> {
+        match self.stream_connection {
+            StreamConnection::Terminated(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// 最後にスナップショット同期した時刻（ミリ秒）。
     pub fn last_synced_at_ms(&self) -> Option<i64> {
         self.last_synced_at_ms
@@ -364,7 +373,9 @@ impl AccountState {
     }
 
     fn mark_snapshot_applied(&mut self, pair: &str) {
-        if let StreamConnection::Disconnected(reason) = self.stream_connection {
+        if let StreamConnection::Disconnected(reason) | StreamConnection::Terminated(reason) =
+            self.stream_connection
+        {
             self.sync_state = AccountSyncState::NeedsResync { reason };
         } else {
             self.sync_state = AccountSyncState::Synced;
@@ -443,7 +454,7 @@ impl AccountState {
             }
         }
 
-        if let Some(reason) = in_flight.resync_reason {
+        if let Some(reason) = self.stream_termination_reason().or(in_flight.resync_reason) {
             self.sync_state = AccountSyncState::NeedsResync { reason };
             self.synced_pairs.remove(pair);
         } else if in_flight.overflowed || in_flight_mutated {
@@ -655,6 +666,11 @@ impl AccountState {
                 self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
                 self.synced_pairs.clear();
             }
+            UserStreamStatus::Terminated { reason } => {
+                self.stream_connection = StreamConnection::Terminated(*reason);
+                self.sync_state = AccountSyncState::NeedsResync { reason: *reason };
+                self.synced_pairs.clear();
+            }
         }
     }
 
@@ -668,7 +684,8 @@ fn status_reason(status: &UserStreamStatus) -> Option<UserStreamResyncReason> {
         UserStreamStatus::Connected => None,
         UserStreamStatus::Reconnected { reason }
         | UserStreamStatus::EventDropped { reason }
-        | UserStreamStatus::Disconnected { reason } => Some(*reason),
+        | UserStreamStatus::Disconnected { reason }
+        | UserStreamStatus::Terminated { reason } => Some(*reason),
     }
 }
 
@@ -809,6 +826,11 @@ impl AccountStateHandle {
 
     pub fn stream_connected(&self) -> bool {
         self.read(AccountState::stream_connected)
+    }
+
+    /// Private Stream が自動復旧を打ち切った場合の停止理由を返す。
+    pub fn stream_termination_reason(&self) -> Option<UserStreamResyncReason> {
+        self.read(AccountState::stream_termination_reason)
     }
 
     pub fn revision(&self) -> u64 {
