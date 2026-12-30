@@ -911,6 +911,22 @@ impl TradingVenue for PaperTradingVenue {
         })
     }
 
+    fn open_orders<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, Vec<OpenOrder>> {
+        Box::pin(async move {
+            let recorder = self.recorder();
+            if recorder.is_none() {
+                return self.query_orders(pair).await;
+            }
+            crate::execution_recording::operation(
+                recorder.as_ref(),
+                "open_orders",
+                serde_json::json!({"pair":pair}),
+                async move { self.query_orders(pair).await },
+            )
+            .await
+        })
+    }
+
     fn account_snapshot<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, AccountSnapshot> {
         Box::pin(async move {
             let recorder = self.recorder();

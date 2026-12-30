@@ -25,7 +25,9 @@ use crate::{
 pub struct AccountStateConfig {
     /// 保持する直近約定履歴（[`UserTrade`]）の最大件数。`0` の場合は保持しない。
     pub max_recent_trades: usize,
-    /// 保持する直近の終端注文（全約定・取消済み [`UserOrderUpdate`]）の最大件数。`0` の場合は保持しない。
+    /// 保持する直近の終端注文（全約定・取消済み [`UserOrderUpdate`]）の最大件数。
+    /// [`UserEvent::OrderInvalidated`] で通知された注文 ID の保持件数もこの上限に従う。
+    /// `0` の場合は保持しない。
     pub max_recent_closed_orders: usize,
     /// スナップショット同期中（in-flight）にバッファリングする対象ペアの注文イベントの最大件数。
     /// 上限を超えた場合、同期完了後に未同期扱いへ戻して再同期を促す。
@@ -170,6 +172,8 @@ pub struct AccountState {
     config: AccountStateConfig,
     open_orders: BTreeMap<OrderId, TrackedOrder>,
     recent_closed_orders: VecDeque<UserOrderUpdate>,
+    recent_invalidated_orders: VecDeque<OrderId>,
+    recent_invalidated_order_ids: HashSet<OrderId>,
     balances: BTreeMap<String, BalanceSnapshot>,
     balances_needing_revalidation: BTreeSet<String>,
     recent_trades: VecDeque<UserTrade>,
@@ -204,6 +208,8 @@ impl AccountState {
             config,
             open_orders: BTreeMap::new(),
             recent_closed_orders: VecDeque::new(),
+            recent_invalidated_orders: VecDeque::new(),
+            recent_invalidated_order_ids: HashSet::new(),
             balances: BTreeMap::new(),
             balances_needing_revalidation: BTreeSet::new(),
             recent_trades: VecDeque::new(),
@@ -271,6 +277,25 @@ impl AccountState {
             .iter()
             .rev()
             .find(|o| o.order_id == order_id)
+    }
+
+    /// 指定 `order_id` が [`UserEvent::OrderInvalidated`] で無効化されたと観測したかを返す。
+    ///
+    /// 詳細付きの終端イベント（[`UserEvent::OrderUpdated`] の `CANCELED_*` / `FULLY_FILLED`）
+    /// が届かない場合でも、無効化を観測した ID を終端到達として照会できる。
+    /// 保持件数は [`AccountStateConfig::max_recent_closed_orders`] に従い、上限を超えると
+    /// 古い ID から忘れる。上限が `0` の場合は常に `false` を返す。
+    pub fn is_order_invalidated(&self, order_id: OrderId) -> bool {
+        self.recent_invalidated_order_ids.contains(&order_id)
+    }
+
+    /// 指定 `order_id` が終端へ到達したと観測したかを返す。
+    ///
+    /// 詳細付きの終端注文を [`Self::closed_order`] で保持しているか、
+    /// [`Self::is_order_invalidated`] が `true` なら終端到達とみなす。
+    /// 詳細付き終端イベントが届く前でも、無効化を観測した注文は `true` になる。
+    pub fn is_order_terminated(&self, order_id: OrderId) -> bool {
+        self.closed_order(order_id).is_some() || self.is_order_invalidated(order_id)
     }
 
     /// 指定通貨の残高を返す。
@@ -467,6 +492,7 @@ impl AccountState {
                 InFlightOrderEvent::Invalidate(order_ids) => {
                     for order_id in order_ids {
                         self.open_orders.remove(order_id);
+                        self.record_invalidated_order(*order_id);
                     }
                 }
             }
@@ -637,6 +663,7 @@ impl AccountState {
             UserEvent::OrderInvalidated(order_ids) => {
                 for order_id in order_ids {
                     self.open_orders.remove(order_id);
+                    self.record_invalidated_order(*order_id);
                 }
             }
             UserEvent::Trade(trades) => {
@@ -668,7 +695,9 @@ impl AccountState {
         }
         if let Some(open) = update.to_open_order() {
             // 既に終端状態として観測済みの注文をオープンへ巻き戻さない。
-            if self.closed_order(update.order_id).is_some() {
+            if self.closed_order(update.order_id).is_some()
+                || self.is_order_invalidated(update.order_id)
+            {
                 return;
             }
             // 既存の最新詳細より約定済み数量が少ない古い更新は巻き戻さない。
@@ -719,6 +748,27 @@ impl AccountState {
             self.recent_closed_orders.pop_front();
         }
         self.recent_closed_orders.push_back(update.clone());
+    }
+
+    fn record_invalidated_order(&mut self, order_id: OrderId) {
+        let max_len = self.config.max_recent_closed_orders;
+        if max_len == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .recent_invalidated_orders
+            .iter()
+            .position(|id| *id == order_id)
+        {
+            self.recent_invalidated_orders.remove(pos);
+        }
+        if self.recent_invalidated_orders.len() >= max_len
+            && let Some(evicted) = self.recent_invalidated_orders.pop_front()
+        {
+            self.recent_invalidated_order_ids.remove(&evicted);
+        }
+        self.recent_invalidated_orders.push_back(order_id);
+        self.recent_invalidated_order_ids.insert(order_id);
     }
 
     fn record_trade(&mut self, trade: &UserTrade) {
@@ -913,6 +963,16 @@ impl AccountStateHandle {
 
     pub fn closed_order(&self, order_id: OrderId) -> Option<UserOrderUpdate> {
         self.read(|s| s.closed_order(order_id).cloned())
+    }
+
+    /// 指定 `order_id` が [`UserEvent::OrderInvalidated`] で無効化されたと観測したかを返す。
+    pub fn is_order_invalidated(&self, order_id: OrderId) -> bool {
+        self.read(|s| s.is_order_invalidated(order_id))
+    }
+
+    /// 指定 `order_id` が終端へ到達したと観測したかを返す。
+    pub fn is_order_terminated(&self, order_id: OrderId) -> bool {
+        self.read(|s| s.is_order_terminated(order_id))
     }
 
     pub fn balance(&self, asset: &str) -> Option<BalanceSnapshot> {
@@ -1278,6 +1338,128 @@ mod tests {
         let trade_ids: Vec<u64> = state.recent_trades().iter().map(|t| t.trade_id).collect();
         assert_eq!(trade_ids, vec![11, 12]);
         assert_eq!(state.recent_trades_for_pair("btc_jpy").len(), 1);
+    }
+
+    #[test]
+    fn order_invalidation_is_queryable_and_blocks_stale_open_updates() {
+        let mut state = AccountState::new();
+        state.apply_user_event(
+            &UserEvent::OrderNew(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(100),
+        );
+        state.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(1)]), Some(200));
+
+        assert!(state.open_order(OrderId(1)).is_none());
+        assert!(state.closed_order(OrderId(1)).is_none());
+        assert!(state.is_order_invalidated(OrderId(1)));
+        assert!(state.is_order_terminated(OrderId(1)));
+
+        // 遅着したオープン通知で無効化済みの注文を復活させない。
+        state.apply_user_event(
+            &UserEvent::OrderNew(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(300),
+        );
+        state.apply_user_event(
+            &UserEvent::OrderUpdated(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::Unfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(310),
+        );
+        assert!(state.open_order(OrderId(1)).is_none());
+
+        // 後から詳細付きの終端通知が届けば closed_order に記録する。
+        state.apply_user_event(
+            &UserEvent::OrderUpdated(vec![sample_order_update(
+                1,
+                "btc_jpy",
+                OrderStatus::CanceledUnfilled,
+                Some("0.2"),
+                "0",
+            )]),
+            Some(320),
+        );
+        assert_eq!(
+            state.closed_order(OrderId(1)).unwrap().status,
+            OrderStatus::CanceledUnfilled
+        );
+        assert!(state.is_order_terminated(OrderId(1)));
+    }
+
+    #[test]
+    fn handle_exposes_invalidation_and_termination_queries() {
+        let handle = AccountStateHandle::new();
+        handle.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(2)]), Some(100));
+        assert!(handle.closed_order(OrderId(2)).is_none());
+        assert!(handle.is_order_invalidated(OrderId(2)));
+        assert!(handle.is_order_terminated(OrderId(2)));
+        assert!(!handle.is_order_invalidated(OrderId(3)));
+        assert!(!handle.is_order_terminated(OrderId(3)));
+    }
+
+    #[test]
+    fn invalidated_order_ids_are_bounded_by_recent_closed_order_limit() {
+        let mut state = AccountState::with_config(AccountStateConfig {
+            max_recent_closed_orders: 2,
+            ..AccountStateConfig::default()
+        });
+        state.apply_user_event(
+            &UserEvent::OrderInvalidated(vec![OrderId(1), OrderId(2), OrderId(3)]),
+            Some(100),
+        );
+        assert!(!state.is_order_invalidated(OrderId(1)));
+        assert!(state.is_order_invalidated(OrderId(2)));
+        assert!(state.is_order_invalidated(OrderId(3)));
+
+        // 同じ ID の再通知では件数を増やさず、直近として更新する。
+        state.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(2)]), Some(200));
+        state.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(4)]), Some(300));
+        assert!(!state.is_order_invalidated(OrderId(3)));
+        assert!(state.is_order_invalidated(OrderId(2)));
+        assert!(state.is_order_invalidated(OrderId(4)));
+
+        let mut disabled = AccountState::with_config(AccountStateConfig {
+            max_recent_closed_orders: 0,
+            ..AccountStateConfig::default()
+        });
+        disabled.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(1)]), None);
+        assert!(!disabled.is_order_invalidated(OrderId(1)));
+    }
+
+    #[test]
+    fn finish_sync_records_in_flight_invalidation_after_snapshot() {
+        let mut state = AccountState::new();
+        let token = state.begin_sync("btc_jpy");
+        state.apply_user_event(&UserEvent::OrderInvalidated(vec![OrderId(5)]), Some(10));
+        let snapshot = AccountSnapshot {
+            open_orders: vec![
+                sample_order_update(5, "btc_jpy", OrderStatus::Unfilled, Some("0.2"), "0")
+                    .to_open_order()
+                    .unwrap(),
+            ],
+            balances: vec![],
+            query: None,
+        };
+        state.finish_sync(token, &snapshot, Some(20));
+
+        assert!(state.open_order(OrderId(5)).is_none());
+        assert!(state.is_order_invalidated(OrderId(5)));
+        assert!(state.is_order_terminated(OrderId(5)));
     }
 
     #[test]

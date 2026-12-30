@@ -135,6 +135,84 @@ async fn balances_schedules_only_the_balance_query_and_records_the_result() {
 }
 
 #[tokio::test]
+async fn open_orders_schedules_only_the_orders_query_and_records_the_result() {
+    let records = Records::default();
+    let recorder =
+        ExecutionRecorder::new("open-orders-test", serde_json::json!({}), records.clone());
+    let venue = venue(PaperClock::Replay { now_ms: 900 }, 0, Some(recorder));
+    venue.advance_replay_time(1000).unwrap();
+    let mut open_orders = Box::pin(venue.open_orders("btc_jpy"));
+    assert!(poll_once(open_orders.as_mut()).await.is_pending());
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["kind"], "orders_query");
+    assert_eq!(pending[0]["sample_at_ms"], 1020);
+    assert_eq!(pending[0]["response_at_ms"], 1060);
+    venue.process_internal_events(1020).unwrap();
+    assert!(poll_once(open_orders.as_mut()).await.is_pending());
+    venue.process_internal_events(1060).unwrap();
+    let orders = open_orders.await.unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].order_id, OrderId(1));
+    assert_eq!(orders[0].pair, "btc_jpy");
+    assert!(venue.pending_operations().is_empty());
+
+    let records = records.0.lock().unwrap();
+    let operation = records
+        .iter()
+        .find(|r| r.kind == "operation_finished" && r.data["operation"] == "open_orders")
+        .unwrap();
+    assert_eq!(operation.data["result"], serde_json::json!(orders));
+    let queries: Vec<_> = records
+        .iter()
+        .filter(|r| r.kind == "paper_query_requested")
+        .collect();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].data["kind"], "orders_query");
+    assert_eq!(queries[0].data["pair"], "btc_jpy");
+    assert!(
+        records
+            .iter()
+            .all(|r| !(r.kind == "paper_query_requested" && r.data["kind"] == "balances_query"))
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.kind == "paper_query_sampled")
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.kind == "paper_query_response")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn open_orders_rejects_other_pairs_without_querying_balances() {
+    let venue = venue(PaperClock::Replay { now_ms: 900 }, 0, None);
+    venue.advance_replay_time(1000).unwrap();
+    let mut open_orders = Box::pin(venue.open_orders("eth_jpy"));
+    assert!(poll_once(open_orders.as_mut()).await.is_pending());
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["kind"], "orders_query");
+    assert_eq!(pending[0]["pair"], "eth_jpy");
+    venue.process_internal_events(1020).unwrap();
+    venue.process_internal_events(1060).unwrap();
+    assert!(matches!(
+        open_orders.await,
+        Err(TradingVenueError::Paper(
+            PaperExecutionError::PairMismatch { .. }
+        ))
+    ));
+    assert!(venue.pending_operations().is_empty());
+}
+
+#[tokio::test]
 async fn individual_samples_are_frozen_and_old_query_cannot_overwrite_new_notifications() {
     for delta in [-100, 0, 100] {
         let v = venue(

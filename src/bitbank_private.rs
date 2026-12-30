@@ -1330,6 +1330,55 @@ mod recording_tests {
     }
 
     #[tokio::test]
+    async fn open_orders_is_one_operation_and_only_gets_active_orders() {
+        let body = r#"{"success":1,"data":{"orders":[{
+            "order_id":7,"pair":"btc_jpy","side":"buy","position_side":null,"type":"limit",
+            "start_amount":"0.2","remaining_amount":"0.1","executed_amount":"0.1",
+            "price":"5000000","post_only":true,"user_cancelable":true,"average_price":"0",
+            "ordered_at":1710000000000,"expire_at":null,"trigger_price":null,
+            "status":"PARTIALLY_FILLED"
+        }]}}"#;
+        let (client, memory, recorder, server) = client(vec![Some((200, body))], 1);
+        let venue = BitbankTradingVenue::new(client).with_recorder(recorder.clone());
+        let orders = venue.open_orders("btc_jpy").await.unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].order_id, crate::order_domain::OrderId(7));
+        assert_eq!(orders[0].pair, "btc_jpy");
+        assert_eq!(
+            orders[0].remaining_amount,
+            crate::book_units::literal("0.1")
+        );
+        server.join().unwrap();
+
+        let records = read_records(&memory.0.lock().unwrap()[..]).unwrap();
+        let calls: Vec<_> = records
+            .iter()
+            .filter(|r| r.kind == "http_finished")
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].data["method"], "GET");
+        assert_eq!(calls[0].data["endpoint"], "/user/spot/active_orders");
+        assert!(
+            records
+                .iter()
+                .filter(|r| r.kind == "http_finished")
+                .all(|r| r.data["endpoint"] != "/user/assets")
+        );
+        let request = records
+            .iter()
+            .find(|r| r.kind == "http_request_started")
+            .unwrap();
+        assert_eq!(request.data["request"]["pair"], "btc_jpy");
+        let operation = records
+            .iter()
+            .find(|r| r.kind == "operation_finished")
+            .unwrap();
+        assert_eq!(operation.data["operation"], "open_orders");
+        assert_eq!(operation.data["result"], serde_json::json!(orders));
+        assert_eq!(calls[0].operation_id, operation.operation_id);
+    }
+
+    #[tokio::test]
     async fn snapshot_is_one_operation_two_http_calls() {
         // 同じ応答を並行する両方のエンドポイント要求に返す。
         let body = r#"{"success":1,"data":{"orders":[],"assets":[]}}"#;
