@@ -12,7 +12,7 @@ use crypto_botters::{
     traits::HandlerOptions,
 };
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 pub(crate) mod http_tests;
@@ -106,6 +106,7 @@ impl std::error::Error for BitbankWithdrawalError {}
 #[derive(Clone)]
 pub struct BitbankPrivateApiClient {
     options: BitbankOptions,
+    post_order_timeout: Option<Duration>,
     transport: crate::recording_http::Transport,
 }
 
@@ -146,8 +147,19 @@ impl BitbankPrivateApiClient {
 
         BitbankPrivateApiClient {
             options: client_options,
+            post_order_timeout: None,
             transport: Default::default(),
         }
+    }
+
+    /// 新規発注に使う HTTP タイムアウトを上書きする。
+    ///
+    /// このクライアントを渡した `BitbankTradingVenue::place_order` にも適用する。
+    /// 残高照会や注文取消にはクライアントの通常のタイムアウトを使う。
+    /// タイムアウト後も取引所で注文が受け付けられた可能性がある。
+    pub fn with_post_order_timeout(mut self, timeout: Duration) -> Self {
+        self.post_order_timeout = Some(timeout);
+        self
     }
 
     // ポジションを確認するために使用する。
@@ -373,6 +385,11 @@ impl BitbankPrivateApiClient {
             );
         }
 
+        let order_options = self.post_order_timeout.map(|timeout| {
+            let mut options = self.options.clone();
+            options.request_config.timeout = timeout;
+            options
+        });
         let request_started_at_ms = crate::execution_recording::timestamp_ms();
         let res: Result<
             BitbankApiResponse,
@@ -380,7 +397,7 @@ impl BitbankPrivateApiClient {
         > = self
             .transport
             .request(
-                &self.options,
+                order_options.as_ref().unwrap_or(&self.options),
                 crypto_botters::http::Method::POST,
                 "/user/spot/order",
                 None::<&()>,
@@ -1516,6 +1533,48 @@ mod recording_tests {
             assert_eq!(attempts[0].data["stage"], expected_stage);
             assert_eq!(attempts[0].data["will_retry"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn post_order_timeout_is_independent_of_query_and_cancel_timeouts() {
+        use crate::book_units::literal;
+        use crate::order_domain::{DesiredLimitOrder, OrderSide};
+
+        let (client, memory, _, server) = client_with_request_observer(
+            vec![
+                Some((200, "__timeout__".into())),
+                Some((200, r#"{"success":1,"data":{"assets":[]}}"#.into())),
+                Some((200, "__order__".into())),
+            ],
+            3,
+            |headers, _| {
+                if !headers.starts_with("POST /user/spot/order ") {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+        );
+        let client = client.with_post_order_timeout(Duration::from_millis(30));
+        let venue = BitbankTradingVenue::new(client.clone());
+        let order = DesiredLimitOrder::limit(
+            "btc_jpy".into(),
+            OrderSide::Buy,
+            literal("1"),
+            literal("100"),
+        );
+
+        assert!(venue.place_order(order.into()).await.is_err());
+        assert!(client.get_assets().await.is_ok());
+        assert!(client.post_cancel_order("btc_jpy", 72).await.is_ok());
+        server.join().unwrap();
+
+        let records = read_records(&memory.0.lock().unwrap()[..]).unwrap();
+        let attempts: Vec<_> = records
+            .iter()
+            .filter(|r| r.kind == "http_finished" && r.data["endpoint"] == "/user/spot/order")
+            .collect();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].data["timeout"], true);
+        assert_eq!(attempts[0].data["will_retry"], false);
     }
 
     #[tokio::test]
