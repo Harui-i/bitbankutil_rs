@@ -141,12 +141,13 @@ impl InFlightSync {
         }
     }
 
-    fn balance_updated_for_pair(&self, pair: &str) -> bool {
+    /// 対象ペアのベース資産残高が同期中に更新されたか。
+    ///
+    /// クォート資産は複数ペアで共有されるため、ここでは競合として扱わない。
+    fn base_balance_updated_for_pair(&self, pair: &str) -> bool {
         // ペア形式が不明ならすべての資産を対象とする。
         match pair.split_once('_') {
-            Some((base, quote)) => {
-                self.updated_assets.contains(base) || self.updated_assets.contains(quote)
-            }
+            Some((base, _)) => self.updated_assets.contains(base),
             None => !self.updated_assets.is_empty(),
         }
     }
@@ -170,6 +171,7 @@ pub struct AccountState {
     open_orders: BTreeMap<OrderId, TrackedOrder>,
     recent_closed_orders: VecDeque<UserOrderUpdate>,
     balances: BTreeMap<String, BalanceSnapshot>,
+    balances_needing_revalidation: BTreeSet<String>,
     recent_trades: VecDeque<UserTrade>,
     recent_trade_ids: HashSet<u64>,
     sync_state: AccountSyncState,
@@ -181,6 +183,7 @@ pub struct AccountState {
     next_sync_token: u64,
     last_completed_sync_token: u64,
     active_syncs: BTreeMap<u64, InFlightSync>,
+    active_balance_refresh: Option<BTreeSet<String>>,
 }
 
 impl Default for AccountState {
@@ -202,6 +205,7 @@ impl AccountState {
             open_orders: BTreeMap::new(),
             recent_closed_orders: VecDeque::new(),
             balances: BTreeMap::new(),
+            balances_needing_revalidation: BTreeSet::new(),
             recent_trades: VecDeque::new(),
             recent_trade_ids: HashSet::new(),
             sync_state: AccountSyncState::Unsynced,
@@ -213,6 +217,7 @@ impl AccountState {
             next_sync_token: 1,
             last_completed_sync_token: 0,
             active_syncs: BTreeMap::new(),
+            active_balance_refresh: None,
         }
     }
 
@@ -276,6 +281,14 @@ impl AccountState {
     /// 保持している全通貨の残高を返す。
     pub fn balances(&self) -> Vec<BalanceSnapshot> {
         self.balances.values().cloned().collect()
+    }
+
+    /// スナップショットとの鮮度順序を確認できず、残高の再確認が必要な資産一覧を返す。
+    ///
+    /// 共有クォート資産の `BalanceUpdated` が同期中に届いた場合など、ペアの同期状態を
+    /// 保ったまま残高だけを再確認する必要がある資産が含まれる。
+    pub fn balances_needing_revalidation(&self) -> &BTreeSet<String> {
+        &self.balances_needing_revalidation
     }
 
     /// 直近の約定履歴を古い順に返す。
@@ -388,6 +401,7 @@ impl AccountState {
         synced_at_ms: Option<i64>,
     ) {
         self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
+        self.balances_needing_revalidation.clear();
         self.mark_snapshot_applied(pair);
         self.bump_revision();
     }
@@ -416,9 +430,12 @@ impl AccountState {
     /// [`Self::begin_sync`] で開始したスナップショット同期を完了する。
     ///
     /// 対象ペアの注文イベントはスナップショット適用後に整合処理する。
-    /// 対象ペアの注文または構成資産の残高が同期中に更新された場合は、
+    /// 対象ペアの注文またはベース資産残高が同期中に更新された場合は、
     /// スナップショットとの鮮度順序を保証できないため要再同期とする。
-    /// 残高には REST の値を採用し、同期中に更新された資産を使う他のペアも要再同期とする。
+    /// 残高には REST の値を採用する。クォート資産など他のペアと共有する資産の残高だけが
+    /// 同期中に更新された場合は、ペアの同期状態を失効させず、その資産を
+    /// [`Self::balances_needing_revalidation`] に記録する。
+    /// 同期中に更新された資産をベース資産として使う他のペアは要再同期とする。
     /// 接続状態や約定履歴は受信時の状態を維持する。
     pub fn finish_sync(
         &mut self,
@@ -438,7 +455,7 @@ impl AccountState {
         let pair = in_flight.pair.as_str();
         self.apply_snapshot_inner(pair, snapshot, synced_at_ms);
         self.synced_pairs
-            .retain(|synced_pair| !in_flight.balance_updated_for_pair(synced_pair));
+            .retain(|synced_pair| !in_flight.base_balance_updated_for_pair(synced_pair));
 
         for event in &in_flight.order_events {
             match event {
@@ -459,7 +476,7 @@ impl AccountState {
             self.sync_state = AccountSyncState::NeedsResync { reason };
             self.synced_pairs.remove(pair);
         } else if in_flight.overflowed
-            || in_flight.balance_updated_for_pair(pair)
+            || in_flight.base_balance_updated_for_pair(pair)
             || !in_flight.order_events.is_empty()
         {
             self.sync_state = AccountSyncState::Unsynced;
@@ -467,6 +484,7 @@ impl AccountState {
         } else {
             self.mark_snapshot_applied(pair);
         }
+        self.balances_needing_revalidation = in_flight.updated_assets.clone();
         self.bump_revision();
     }
 
@@ -520,67 +538,93 @@ impl AccountState {
         }
     }
 
+    fn begin_balance_refresh(&mut self) {
+        self.active_balance_refresh = Some(BTreeSet::new());
+    }
+
+    fn finish_balance_refresh(&mut self, balances: &[BalanceSnapshot]) {
+        let updated_assets = self.active_balance_refresh.take().unwrap_or_default();
+        self.balances.clear();
+        for balance in balances {
+            self.balances.insert(balance.asset.clone(), balance.clone());
+        }
+        self.balances_needing_revalidation = updated_assets;
+        self.bump_revision();
+    }
+
+    fn cancel_balance_refresh(&mut self) {
+        self.active_balance_refresh = None;
+    }
+
     fn apply_user_event_inner(
         &mut self,
         event: &UserEvent,
         received_at_ms: Option<i64>,
         record_in_flight: bool,
     ) {
-        if record_in_flight && !self.active_syncs.is_empty() {
-            let max_in_flight = self.config.max_in_flight_events;
-            for in_flight in self.active_syncs.values_mut() {
-                let pair = in_flight.pair.as_str();
-                let order_event = match event {
-                    UserEvent::OrderNew(updates) | UserEvent::OrderUpdated(updates) => {
-                        let relevant: Vec<_> = updates
-                            .iter()
-                            .filter(|update| update.pair == pair)
-                            .cloned()
-                            .collect();
-                        (!relevant.is_empty()).then_some(InFlightOrderEvent::Update(relevant))
-                    }
-                    UserEvent::OrderInvalidated(ids) => {
-                        // 通知にペアがないため、対象外と判明している注文だけ除外する。
-                        let relevant: Vec<_> = ids
-                            .iter()
-                            .copied()
-                            .filter(|id| {
-                                self.open_orders
-                                    .get(id)
-                                    .map(|tracked| tracked.order.pair.as_str())
-                                    .or_else(|| {
-                                        self.recent_closed_orders
-                                            .iter()
-                                            .rev()
-                                            .find(|order| order.order_id == *id)
-                                            .map(|order| order.pair.as_str())
-                                    })
-                                    .is_none_or(|known_pair| known_pair == pair)
-                            })
-                            .collect();
-                        (!relevant.is_empty()).then_some(InFlightOrderEvent::Invalidate(relevant))
-                    }
-                    UserEvent::BalanceUpdated(balances) => {
-                        in_flight
-                            .updated_assets
-                            .extend(balances.iter().map(|balance| balance.asset.clone()));
-                        None
-                    }
-                    UserEvent::StreamStatus(status) => {
-                        if status.requires_resync() {
-                            in_flight.resync_reason = status_reason(status);
+        if record_in_flight {
+            if !self.active_syncs.is_empty() {
+                let max_in_flight = self.config.max_in_flight_events;
+                for in_flight in self.active_syncs.values_mut() {
+                    let pair = in_flight.pair.as_str();
+                    let order_event = match event {
+                        UserEvent::OrderNew(updates) | UserEvent::OrderUpdated(updates) => {
+                            let relevant: Vec<_> = updates
+                                .iter()
+                                .filter(|update| update.pair == pair)
+                                .cloned()
+                                .collect();
+                            (!relevant.is_empty()).then_some(InFlightOrderEvent::Update(relevant))
                         }
-                        None
-                    }
-                    UserEvent::Trade(_) => None,
-                };
-                if let Some(order_event) = order_event {
-                    if in_flight.order_events.len() < max_in_flight {
-                        in_flight.order_events.push(order_event);
-                    } else {
-                        in_flight.overflowed = true;
+                        UserEvent::OrderInvalidated(ids) => {
+                            // 通知にペアがないため、対象外と判明している注文だけ除外する。
+                            let relevant: Vec<_> = ids
+                                .iter()
+                                .copied()
+                                .filter(|id| {
+                                    self.open_orders
+                                        .get(id)
+                                        .map(|tracked| tracked.order.pair.as_str())
+                                        .or_else(|| {
+                                            self.recent_closed_orders
+                                                .iter()
+                                                .rev()
+                                                .find(|order| order.order_id == *id)
+                                                .map(|order| order.pair.as_str())
+                                        })
+                                        .is_none_or(|known_pair| known_pair == pair)
+                                })
+                                .collect();
+                            (!relevant.is_empty())
+                                .then_some(InFlightOrderEvent::Invalidate(relevant))
+                        }
+                        UserEvent::BalanceUpdated(balances) => {
+                            in_flight
+                                .updated_assets
+                                .extend(balances.iter().map(|balance| balance.asset.clone()));
+                            None
+                        }
+                        UserEvent::StreamStatus(status) => {
+                            if status.requires_resync() {
+                                in_flight.resync_reason = status_reason(status);
+                            }
+                            None
+                        }
+                        UserEvent::Trade(_) => None,
+                    };
+                    if let Some(order_event) = order_event {
+                        if in_flight.order_events.len() < max_in_flight {
+                            in_flight.order_events.push(order_event);
+                        } else {
+                            in_flight.overflowed = true;
+                        }
                     }
                 }
+            }
+            if let UserEvent::BalanceUpdated(balances) = event
+                && let Some(updated_assets) = self.active_balance_refresh.as_mut()
+            {
+                updated_assets.extend(balances.iter().map(|balance| balance.asset.clone()));
             }
         }
 
@@ -756,6 +800,36 @@ struct SyncGuard {
     token: Option<SyncToken>,
 }
 
+struct BalanceRefreshGuard {
+    handle: AccountStateHandle,
+    active: bool,
+}
+
+impl BalanceRefreshGuard {
+    fn start(handle: AccountStateHandle) -> Self {
+        handle.write(|s| s.begin_balance_refresh());
+        Self {
+            handle,
+            active: true,
+        }
+    }
+
+    fn finish(mut self, balances: &[BalanceSnapshot]) {
+        if self.active {
+            self.handle.write(|s| s.finish_balance_refresh(balances));
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for BalanceRefreshGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.handle.write(AccountState::cancel_balance_refresh);
+        }
+    }
+}
+
 impl SyncGuard {
     fn start(handle: AccountStateHandle, pair: &str) -> Self {
         let token = handle.write(|s| s.begin_sync(pair));
@@ -847,6 +921,11 @@ impl AccountStateHandle {
 
     pub fn balances(&self) -> Vec<BalanceSnapshot> {
         self.read(AccountState::balances)
+    }
+
+    /// スナップショットとの鮮度順序を確認できず、残高の再確認が必要な資産一覧を返す。
+    pub fn balances_needing_revalidation(&self) -> BTreeSet<String> {
+        self.read(|s| s.balances_needing_revalidation.clone())
     }
 
     pub fn recent_trades(&self) -> Vec<UserTrade> {
@@ -997,6 +1076,22 @@ impl AccountStateHandle {
         }
         self.sync_locked(venue, pair).await?;
         Ok(true)
+    }
+
+    /// [`TradingVenue::balances`] だけを呼び出して残高キャッシュを最新化する。
+    ///
+    /// スナップショット照会を行わず、注文キャッシュとペアの同期状態は変更しない。
+    /// 要求中に届いた `BalanceUpdated` の資産は、応答との鮮度順序を確認できないため
+    /// [`Self::balances_needing_revalidation`] に残る。
+    pub async fn refresh_balances<V: TradingVenue>(
+        &self,
+        venue: &V,
+    ) -> Result<Vec<BalanceSnapshot>, TradingVenueError> {
+        let _lock = self.sync_lock.lock().await;
+        let guard = BalanceRefreshGuard::start(self.clone());
+        let balances = venue.balances().await?;
+        guard.finish(&balances);
+        Ok(balances)
     }
 }
 
@@ -1289,15 +1384,16 @@ mod tests {
         assert!(state.is_pair_synced("eth_jpy"));
         assert!(state.open_order(OrderId(42)).is_none());
 
-        for asset in ["eth", "jpy"] {
+        for (asset, expected_synced) in [("eth", false), ("jpy", true)] {
             let token = state.begin_sync("eth_jpy");
             state.apply_user_event(
                 &UserEvent::BalanceUpdated(vec![sample_balance(asset, "1", "0", "1")]),
                 None,
             );
             state.finish_sync(token, &snapshot, None);
-            assert!(!state.is_pair_synced("eth_jpy"), "{asset}");
+            assert_eq!(state.is_pair_synced("eth_jpy"), expected_synced, "{asset}");
         }
+        assert!(state.balances_needing_revalidation().contains("jpy"));
 
         let order = sample_order_update(43, "eth_jpy", OrderStatus::Unfilled, Some("1"), "0");
         let token = state.begin_sync("eth_jpy");
@@ -1309,6 +1405,42 @@ mod tests {
         state.finish_sync(token, &snapshot, None);
         assert!(!state.is_pair_synced("eth_jpy"));
         assert!(state.open_order(OrderId(43)).is_none());
+    }
+
+    #[test]
+    fn shared_quote_balance_update_keeps_pair_sync_and_marks_balance_for_revalidation() {
+        let mut state = AccountState::new();
+        let snapshot = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("jpy", "1000", "0", "1000")],
+            query: None,
+        };
+        state.apply_snapshot("btc_jpy", &snapshot, None);
+        assert!(state.is_pair_synced("btc_jpy"));
+
+        // 別ペア（btc_jpy）の取引による共有クォート資産の残高通知だけが eth_jpy 同期中に届く。
+        let token = state.begin_sync("eth_jpy");
+        state.apply_user_event(
+            &UserEvent::BalanceUpdated(vec![sample_balance("jpy", "900", "100", "1000")]),
+            None,
+        );
+        state.finish_sync(token, &snapshot, None);
+
+        assert_eq!(state.sync_state(), AccountSyncState::Synced);
+        assert!(state.is_pair_synced("eth_jpy"));
+        assert!(state.is_pair_synced("btc_jpy"));
+        assert_eq!(
+            state.balances_needing_revalidation(),
+            &BTreeSet::from(["jpy".to_owned()])
+        );
+        // スナップショット適用時は REST の値を採用し、鮮度は要再確認として別管理する。
+        assert_eq!(state.balance("jpy").unwrap().free_amount, literal("1000"));
+
+        // 競合のない再同期では REST の残高が確定する。
+        let token = state.begin_sync("eth_jpy");
+        state.finish_sync(token, &snapshot, None);
+        assert!(state.is_pair_synced("eth_jpy"));
+        assert!(state.balances_needing_revalidation().is_empty());
     }
 
     #[test]
@@ -1605,5 +1737,102 @@ mod tests {
         assert!(!ran_second);
         assert_eq!(venue.calls.load(Ordering::SeqCst), 1);
         assert!(handle.is_pair_synced("btc_jpy"));
+    }
+
+    #[tokio::test]
+    async fn handle_refreshes_stale_balances_with_one_balance_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct QuoteConflictVenue {
+            handle: AccountStateHandle,
+            snapshot_calls: Arc<AtomicUsize>,
+            balance_calls: Arc<AtomicUsize>,
+        }
+
+        impl TradingVenue for QuoteConflictVenue {
+            fn account_snapshot<'a>(
+                &'a self,
+                _pair: &'a str,
+            ) -> TradingVenueFuture<'a, AccountSnapshot> {
+                self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                let handle = self.handle.clone();
+                Box::pin(async move {
+                    handle.apply_user_event(
+                        &UserEvent::BalanceUpdated(vec![sample_balance(
+                            "jpy", "900", "100", "1000",
+                        )]),
+                        None,
+                    );
+                    Ok(AccountSnapshot {
+                        open_orders: vec![],
+                        balances: vec![
+                            sample_balance("jpy", "1000", "0", "1000"),
+                            sample_balance("eth", "1", "0", "1"),
+                        ],
+                        query: None,
+                    })
+                })
+            }
+
+            fn balances(&self) -> TradingVenueFuture<'_, Vec<BalanceSnapshot>> {
+                self.balance_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(vec![
+                        sample_balance("jpy", "700", "300", "1000"),
+                        sample_balance("eth", "1", "0", "1"),
+                    ])
+                })
+            }
+
+            fn place_order(
+                &self,
+                _request: PlacementRequest,
+            ) -> TradingVenueFuture<'_, PlacedOrder> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+
+            fn cancel_orders<'a>(
+                &'a self,
+                _pair: &'a str,
+                _order_ids: Vec<OrderId>,
+            ) -> TradingVenueFuture<'a, crate::trading_venue::CancelOrdersResult> {
+                Box::pin(async { Err(TradingVenueError::Unavailable) })
+            }
+        }
+
+        let handle = AccountStateHandle::new();
+        let snapshot = AccountSnapshot {
+            open_orders: vec![],
+            balances: vec![sample_balance("jpy", "1000", "0", "1000")],
+            query: None,
+        };
+        handle.apply_snapshot("btc_jpy", &snapshot, None);
+
+        let venue = QuoteConflictVenue {
+            handle: handle.clone(),
+            snapshot_calls: Arc::new(AtomicUsize::new(0)),
+            balance_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        handle.sync(&venue, "eth_jpy").await.unwrap();
+
+        assert!(handle.is_pair_synced("btc_jpy"));
+        assert!(handle.is_pair_synced("eth_jpy"));
+        assert_eq!(
+            handle.balances_needing_revalidation(),
+            BTreeSet::from(["jpy".to_owned()])
+        );
+        assert_eq!(handle.balance("jpy").unwrap().free_amount, literal("1000"));
+        assert_eq!(venue.snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(venue.balance_calls.load(Ordering::SeqCst), 0);
+
+        let balances = handle.refresh_balances(&venue).await.unwrap();
+        assert_eq!(balances.len(), 2);
+        assert_eq!(handle.balance("jpy").unwrap().free_amount, literal("700"));
+        assert!(handle.balances_needing_revalidation().is_empty());
+        assert_eq!(venue.snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(venue.balance_calls.load(Ordering::SeqCst), 1);
+        assert!(handle.is_pair_synced("btc_jpy"));
+        assert!(handle.is_pair_synced("eth_jpy"));
     }
 }
