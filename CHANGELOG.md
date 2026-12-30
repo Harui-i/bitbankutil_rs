@@ -1,5 +1,30 @@
 # 変更履歴
 
+## 0.14.0
+
+### 互換性に影響する変更
+
+- 口座スナップショットの同期を直接管理する場合は、`AccountState::begin_sync(pair)` で対象ペアを指定し、`finish_sync(token, &snapshot, synced_at_ms)` からペア引数を外してください。
+- `UserStreamStatus` に `Terminated { reason }` を追加しました。網羅的な `match` では、一時切断を表す `Disconnected` と、自動復旧を打ち切ったことを表す `Terminated` をそれぞれ処理してください。
+
+### 追加
+
+- `AccountStateHandle::subscribe_revision()` で、口座キャッシュの更新を非同期に待てます。
+- `BitbankPrivateApiClient::with_post_order_timeout()` で、新規発注の HTTP タイムアウトを個別に設定できます。この設定は同じクライアントを使う `BitbankTradingVenue::place_order` にも適用します。
+- `TradingVenue::balances()` で口座全体の残高を照会できます。live trading では `GET /user/assets` だけを使用し、paper trading と backtest では残高照会用の遅延を再現します。照会は `ExecutionRecorder` に記録されます。
+- Private Stream の停止理由は `stream_termination_reason()`、購読タスクの終了は `BitbankBotRuntime::is_private_stream_finished()` で確認できます。
+- レート制限などで送信前に待つ独自 venue は、`TradingVenue::account_snapshot_for_sync()` を実装し、最初の REST 照会の直前に同期中の通知の記録を開始できます。
+
+### 変更
+
+- 同梱の `Cargo.lock` で、yank 済みの `serde`、`serde_core`、`serde_derive` 1.0.229 を 1.0.230 に更新しました。
+
+### 修正
+
+- 市場イベントの入力バッファが満杯で戦略ハンドラが待機している間も、Private Stream の受信と口座キャッシュの更新を続けます。戦略への未配送通知は件数制限なしで保持します。
+- Private Stream のトークンが拒否された場合、最大 3 回まで再取得します。致命的なエラーで停止すると口座キャッシュを要再同期とし、停止理由を通知します。
+- スナップショット同期中の注文イベントを対象ペアごとに照合します。同期中に残高が変わった資産を使う他のペアも要再同期にします。
+
 ## 0.13.0
 
 ### 互換性に影響する変更
