@@ -1,5 +1,22 @@
 # 変更履歴
 
+## 0.15.0
+
+### 追加
+
+- `TradingVenue::private_stream_credentials()` を追加しました。Private Stream の認証情報取得を venue 経由で行いたいラッパーは、このメソッドで予算を確保して内側の venue に委譲できます。対応しない venue の既定実装は `TradingVenueError::Unavailable` を返します。
+- `PrivateStreamSource::with_trading_venue()` を追加しました。`BitbankTradingVenue::bitbank_private_stream_source()` が返す source の認証取得を、指定した venue の `TradingVenue::private_stream_credentials()` 経由に切り替えられます。
+- `BitbankPrivateApiClient::without_http_retries()` を追加しました。取得・取消・出金照会を含むすべての Private API 操作を、1 操作につき HTTP 要求 1 回に固定できます。
+
+### 変更
+
+- `BitbankPrivateApiClient::new()` で HTTP 再試行回数を明示的に 1 に設定し、依存 crate の既定値に依存しないようにしました。
+
+### 修正
+
+- 自動口座同期が一過性のエラーや曖昧な in-flight イベントで未同期のまま終了した場合、Private Stream 接続中は待機時間を延ばしながら再試行するようにしました。live では 1 秒、2 秒、4 秒…（上限 30 秒）で再試行し、切断・終了を検知すると待機を打ち切ります。replay では追加の再試行を最大 3 回に限定します。再接続や欠落通知で同期済みペアが失効した場合は、待機をやり直さずに失効したペアから再同期します。
+- 口座同期の失敗ログに `action=retry_later` と `retry_delay_ms` を追加しました。
+
 ## 0.14.0
 
 ### 互換性に影響する変更
