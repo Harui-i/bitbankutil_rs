@@ -85,6 +85,20 @@ impl PaperTradingVenue {
         Ok(balances)
     }
 
+    pub(super) async fn query_orders(
+        &self,
+        pair: &str,
+    ) -> Result<Vec<OpenOrder>, TradingVenueError> {
+        let part = self.query_part(Some(pair), Endpoint::Orders).await?;
+        let Values::Orders(open_orders) = part.values else {
+            unreachable!()
+        };
+        Ok(open_orders
+            .into_iter()
+            .filter(|order| order.pair == pair)
+            .collect())
+    }
+
     pub(super) async fn query_account(
         &self,
         pair: &str,

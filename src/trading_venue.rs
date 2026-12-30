@@ -196,6 +196,16 @@ pub trait TradingVenue: Clone + Send + Sync + 'static {
         Box::pin(async { Err(TradingVenueError::Unavailable) })
     }
 
+    /// 指定ペアのアクティブ注文だけを照会する。
+    ///
+    /// live trading では `GET /user/spot/active_orders` の 1 GET だけを使い、
+    /// 残高照会（`GET /user/assets`）は発行しない。paper trading と backtest では
+    /// 注文一覧照会用の遅延に従う。残高が不要な注文確認や取消後のリカバリ照会に使う。
+    /// 対応しない venue は [`TradingVenueError::Unavailable`] を返す。
+    fn open_orders<'a>(&'a self, _pair: &'a str) -> TradingVenueFuture<'a, Vec<OpenOrder>> {
+        Box::pin(async { Err(TradingVenueError::Unavailable) })
+    }
+
     fn account_snapshot<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, AccountSnapshot>;
 
     /// キャッシュ同期用にスナップショットを取得する。
@@ -279,15 +289,21 @@ fn convert_account_snapshot(
     assets: BitbankAssetsData,
 ) -> Result<AccountSnapshot, TradingVenueError> {
     Ok(AccountSnapshot {
-        open_orders: orders
-            .orders
-            .iter()
-            .map(OpenOrder::try_from)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(TradingVenueError::Parse)?,
+        open_orders: convert_open_orders(orders)?,
         balances: convert_balances(assets)?,
         query: None,
     })
+}
+
+fn convert_open_orders(
+    orders: BitbankActiveOrdersResponse,
+) -> Result<Vec<OpenOrder>, TradingVenueError> {
+    orders
+        .orders
+        .iter()
+        .map(OpenOrder::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(TradingVenueError::Parse)
 }
 
 fn convert_balances(assets: BitbankAssetsData) -> Result<Vec<BalanceSnapshot>, TradingVenueError> {
@@ -401,6 +417,22 @@ impl TradingVenue for BitbankTradingVenue {
                     .await
                     .map_err(TradingVenueError::Bitbank)?;
                 convert_balances(assets)
+            },
+        ))
+    }
+
+    fn open_orders<'a>(&'a self, pair: &'a str) -> TradingVenueFuture<'a, Vec<OpenOrder>> {
+        Box::pin(crate::execution_recording::operation(
+            self.recorder.as_ref(),
+            "open_orders",
+            serde_json::json!({"pair":pair}),
+            async move {
+                let orders = self
+                    .api_client
+                    .get_active_orders(Some(pair), None, None, None, None, None)
+                    .await
+                    .map_err(TradingVenueError::Bitbank)?;
+                convert_open_orders(orders)
             },
         ))
     }
@@ -521,6 +553,10 @@ mod tests {
         NoTradingVenue.on_market_event(&event).unwrap();
         assert!(matches!(
             NoTradingVenue.account_snapshot("btc_jpy").await,
+            Err(TradingVenueError::Unavailable)
+        ));
+        assert!(matches!(
+            NoTradingVenue.open_orders("btc_jpy").await,
             Err(TradingVenueError::Unavailable)
         ));
         let request =
