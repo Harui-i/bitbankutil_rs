@@ -1,5 +1,25 @@
 # 変更履歴
 
+## 0.18.0
+
+### 互換性に影響する変更
+
+- paper trading / backtest の遅延設定 `PaperLatencyConfig` が分布モデルに対応しました。`PaperOperationLatency` の `entry_ms` / `response_ms` は `entry` / `response`（`LatencyDistribution`）に、`PaperLatencyConfig::notification_ms` は `notification`（`LatencyDistribution`）になりました。固定遅延を維持する場合は `PaperOperationLatency::fixed(entry_ms, response_ms)` と `LatencyDistribution::fixed(ms)` を使用してください。
+- `PaperLatencyConfig::cancellation` の型が `PaperCancellationLatency` になり、`PaperLatencyConfig` に `seed`・`minute_stall`・`post_worker_pool` が追加されました。既存の `PaperOperationLatency` は `PaperCancellationLatency::from` で変換でき、未指定のフィールドは `..Default::default()` で補えます。
+- 遅延設定型は `Copy` / `Eq` を実装しなくなり、`PaperSettlementStatus` は `Eq` を実装しなくなりました。所有権が必要な場合は `clone()`、同値比較には `PartialEq` を使用してください。
+- paper 実行記録の `paper_latency_model` は新しい `PaperLatencyConfig` 形式で保存され、`paper_operation_requested` / `paper_operation_effective` には `entry_delay_ms`・`response_delay_ms`・`stalled`・`worker_collision`・`fast_empty` が追加されました。旧形式の記録を読む・比較する処理は新しい形式に合わせてください。
+
+### 追加
+
+- `LatencyDistribution`（`Fixed` / `Normal` / `ShiftedLogNormal` / `Mixture`）、`WeightedLatencyDistribution`、`DeterministicRng`、`PaperCancellationLatency`、`MinuteStallWindow`、`MinuteStallModel`、`AdaptiveMinuteStallConfig`、`WorkerPoolConfig`、`DepthStallEstimator`、`PostWorkerPool`、`apply_minute_stall` を追加しました。`PaperLatencyConfig::validate` と `PaperLatencyConfig::bitbank_spot_realistic(seed)` プリセットも利用できます。
+- `PaperLatencyConfig` の `minute_stall` で毎分の定期ストール、`post_worker_pool` で発注・取消が共有するワーカーの衝突、`cancellation.fast_empty` で取消可能な注文が残っていない場合の早期応答を再現できます。`DepthStallEstimator` は差分板更新の間隔からストール窓をオンラインで推定します。
+- `MarketDepthSnapshot::is_diff()` を追加しました。差分更新（`depth_diff`）から作成した板かどうかを返します。
+
+### 変更
+
+- paper trading / backtest の遅延・ストール・ワーカー衝突は、`seed` と操作種別ごとの独立した乱数ストリームから決定的に生成します。同じ `seed` と同じ入力列からは同じ遅延列を再現でき、照会を追加しても発注・取消の乱数列は変化しません。
+- paper trading / backtest は差分板の更新間隔から毎分ストールを推定し、`PaperTradingVenue` と `OwnedPaperExecution` で共通の遅延モデルを使用します。
+
 ## 0.17.0
 
 ### 追加
