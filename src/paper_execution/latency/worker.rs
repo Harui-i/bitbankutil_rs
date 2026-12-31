@@ -8,7 +8,6 @@ pub(crate) struct WorkerAcquire {
     pub(crate) slot: usize,
     pub(crate) worker_collision: bool,
     pub(crate) entry_ms: i64,
-    pub(crate) predecessor_op_id: Option<u64>,
     pub(crate) handover_ms: Option<i64>,
 }
 
@@ -47,7 +46,7 @@ impl PostWorkerPool {
             .iter()
             .max_by_key(|(op_id, response_at)| (**response_at, **op_id))
             .map(|(&op_id, &response_at)| (op_id, response_at));
-        if let Some((pred_id, busy_until)) = latest {
+        if let Some((_, busy_until)) = latest {
             let handover_ms = self.handover.sample(rng);
             let earliest = busy_until
                 .max(now_ms)
@@ -57,7 +56,6 @@ impl PostWorkerPool {
                 slot,
                 worker_collision: true,
                 entry_ms: entry_ms.max(earliest),
-                predecessor_op_id: Some(pred_id),
                 handover_ms: Some(handover_ms),
             })
         } else {
@@ -65,7 +63,6 @@ impl PostWorkerPool {
                 slot,
                 worker_collision: false,
                 entry_ms,
-                predecessor_op_id: None,
                 handover_ms: None,
             })
         }
@@ -102,6 +99,15 @@ impl PostWorkerPool {
             in_flight.remove(&op_id);
         }
     }
+
+    /// 指定操作より前にキューへ入った未完了操作のうち、最も遅い応答完了予定時刻を返す。
+    pub(crate) fn max_in_flight_before(&self, slot: usize, op_id: u64) -> Option<i64> {
+        self.in_flight
+            .get(slot)?
+            .range(..op_id)
+            .map(|(_, &response_at)| response_at)
+            .max()
+    }
 }
 
 #[cfg(test)]
@@ -117,30 +123,25 @@ mod tests {
         let mut pool = PostWorkerPool::new(&config);
         let mut rng = DeterministicRng::new(1);
         let first = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(first.predecessor_op_id, None);
         assert_eq!(first.handover_ms, None);
         pool.reserve(first.slot, 1, 100);
 
         let second = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(second.predecessor_op_id, Some(1));
         assert_eq!(second.handover_ms, Some(5));
         assert_eq!(second.entry_ms, 105);
         pool.reserve(second.slot, 2, 200);
 
         let third = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(third.predecessor_op_id, Some(2));
         assert_eq!(third.entry_ms, 205);
 
         // 直近の操作を前倒ししても、他の未完了操作は予約として残る。
         pool.shorten(second.slot, 2, 50);
         let behind_first = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(behind_first.predecessor_op_id, Some(1));
         assert_eq!(behind_first.entry_ms, 105);
 
         // 完了した操作だけを未完了一覧から外す。
         pool.complete(second.slot, 1);
         let behind_second = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(behind_second.predecessor_op_id, Some(2));
         assert_eq!(behind_second.entry_ms, 55);
         pool.complete(second.slot, 2);
         let free = pool.acquire(100, 10, &mut rng).unwrap();
@@ -160,7 +161,6 @@ mod tests {
         pool.reserve(first.slot, 10, 100);
         let overdue = pool.acquire(120, 10, &mut rng).unwrap();
         assert!(overdue.worker_collision);
-        assert_eq!(overdue.predecessor_op_id, Some(10));
         assert_eq!(overdue.handover_ms, Some(5));
         assert_eq!(overdue.entry_ms, 125);
     }
@@ -182,13 +182,11 @@ mod tests {
         assert_eq!(pool.in_flight[0][&1], 400);
         assert_eq!(pool.in_flight[0][&2], 200);
         let behind_extended = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(behind_extended.predecessor_op_id, Some(1));
         assert_eq!(behind_extended.entry_ms, 405);
 
         pool.extend(second.slot, 2, 500);
         assert_eq!(pool.in_flight[0][&2], 500);
         let behind_latest = pool.acquire(0, 10, &mut rng).unwrap();
-        assert_eq!(behind_latest.predecessor_op_id, Some(2));
         assert_eq!(behind_latest.entry_ms, 505);
 
         pool.shorten(second.slot, 2, 100);
@@ -196,7 +194,8 @@ mod tests {
         assert_eq!(pool.in_flight[0][&1], 400);
         pool.complete(second.slot, 1);
         let after_complete = pool.acquire(50, 10, &mut rng).unwrap();
-        assert_eq!(after_complete.predecessor_op_id, Some(2));
         assert_eq!(after_complete.entry_ms, 105);
+        assert_eq!(pool.max_in_flight_before(second.slot, 2), None);
+        assert_eq!(pool.max_in_flight_before(second.slot, 3), Some(100));
     }
 }

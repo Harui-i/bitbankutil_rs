@@ -36,7 +36,6 @@ enum Internal {
         stalled: bool,
         worker_collision: bool,
         worker_slot: Option<usize>,
-        worker_predecessor: Option<u64>,
         worker_handover_ms: Option<i64>,
         reply: Reply<PlacedOrder>,
     },
@@ -51,7 +50,6 @@ enum Internal {
         fast_entry_delay_ms: i64,
         fast_response_delay: i64,
         worker_slot: Option<usize>,
-        worker_predecessor: Option<u64>,
         worker_handover_ms: Option<i64>,
         worker_collision: bool,
         stalled: bool,
@@ -65,7 +63,6 @@ enum Internal {
         response_delay: i64,
         fast_response_delay: Option<i64>,
         worker_slot: Option<usize>,
-        worker_predecessor: Option<u64>,
         worker_handover_ms: Option<i64>,
         entry_delay_ms: i64,
         stalled: bool,
@@ -1197,7 +1194,6 @@ fn process_events(
                     stalled,
                     worker_collision,
                     worker_slot,
-                    worker_predecessor: _,
                     worker_handover_ms: _,
                     reply,
                 } => {
@@ -1257,7 +1253,6 @@ fn process_events(
                     fast_entry_delay_ms,
                     fast_response_delay,
                     worker_slot,
-                    worker_predecessor,
                     worker_handover_ms,
                     worker_collision,
                     stalled,
@@ -1322,7 +1317,6 @@ fn process_events(
                                 response_delay,
                                 fast_response_delay: Some(fast_response_delay),
                                 worker_slot,
-                                worker_predecessor,
                                 worker_handover_ms,
                                 entry_delay_ms: full_entry_delay_ms,
                                 stalled,
@@ -1340,7 +1334,6 @@ fn process_events(
                     response_delay,
                     fast_response_delay,
                     worker_slot,
-                    worker_predecessor: _,
                     worker_handover_ms: _,
                     entry_delay_ms,
                     stalled,
@@ -1606,26 +1599,26 @@ fn update_pending_execution(
     }
 }
 
-fn worker_linkage(event: &Internal) -> Option<(Option<usize>, Option<u64>, Option<i64>)> {
+fn worker_event_info(event: &Internal) -> Option<(u64, Option<usize>, Option<i64>)> {
     match event {
         Internal::Place {
+            id,
             worker_slot,
-            worker_predecessor,
             worker_handover_ms,
             ..
         }
         | Internal::Cancel {
+            id,
             worker_slot,
-            worker_predecessor,
             worker_handover_ms,
             ..
         }
         | Internal::CancelPrecheck {
+            id,
             worker_slot,
-            worker_predecessor,
             worker_handover_ms,
             ..
-        } => Some((*worker_slot, *worker_predecessor, *worker_handover_ms)),
+        } => Some((*id, *worker_slot, *worker_handover_ms)),
         _ => None,
     }
 }
@@ -1641,126 +1634,107 @@ fn extend_worker_completion(
     if let Some(pool) = &mut s.worker_pool {
         pool.extend(slot, root_op_id, new_response_at);
     }
-    let mut propagation = VecDeque::from([(root_op_id, new_response_at)]);
-    while let Some((predecessor_id, predecessor_response_at)) = propagation.pop_front() {
-        let matching: Vec<((i64, u8, u64), i64)> = s
-            .events
-            .iter()
-            .filter_map(|(key, scheduled)| {
-                let (worker_slot, worker_predecessor, worker_handover_ms) =
-                    worker_linkage(&scheduled.event)?;
-                if worker_slot == Some(slot) && worker_predecessor == Some(predecessor_id) {
-                    worker_handover_ms.map(|handover_ms| (*key, handover_ms))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (key, handover_ms) in matching {
-            let Some(scheduled) = s.events.remove(&key) else {
-                continue;
-            };
-            let ScheduledInternal { context, mut event } = scheduled;
-            let earliest = add(predecessor_response_at, handover_ms)?;
-            let mut next_key = key;
-            match &mut event {
-                Internal::Place {
-                    id,
-                    response_at,
-                    response_delay,
-                    stalled,
-                    ..
-                } => {
-                    if earliest > key.0 {
-                        let (new_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
-                        let follower_id = *id;
-                        let new_response = (*response_at).max(add(new_entry, *response_delay)?);
-                        *response_at = new_response;
-                        *stalled = *stalled || new_stalled;
-                        let final_stalled = *stalled;
-                        update_pending_execution(
-                            s,
-                            follower_id,
-                            new_entry,
-                            e.config.time_model.local_to_exchange_ms(new_entry).ok(),
-                            new_response,
-                            final_stalled,
-                        );
-                        if let Some(pool) = &mut s.worker_pool {
-                            pool.extend(slot, follower_id, new_response);
-                        }
-                        propagation.push_back((follower_id, new_response));
-                        next_key = (new_entry, key.1, key.2);
-                    }
-                }
-                Internal::Cancel {
-                    id,
-                    response_at,
-                    response_delay,
-                    stalled,
-                    ..
-                } => {
-                    if earliest > key.0 {
-                        let (new_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
-                        let follower_id = *id;
-                        let new_response = (*response_at).max(add(new_entry, *response_delay)?);
-                        *response_at = new_response;
-                        *stalled = *stalled || new_stalled;
-                        let final_stalled = *stalled;
-                        update_pending_execution(
-                            s,
-                            follower_id,
-                            new_entry,
-                            e.config.time_model.local_to_exchange_ms(new_entry).ok(),
-                            new_response,
-                            final_stalled,
-                        );
-                        if let Some(pool) = &mut s.worker_pool {
-                            pool.extend(slot, follower_id, new_response);
-                        }
-                        propagation.push_back((follower_id, new_response));
-                        next_key = (new_entry, key.1, key.2);
-                    }
-                }
-                Internal::CancelPrecheck {
-                    id,
-                    full_entry,
-                    full_response_at,
-                    response_delay,
-                    stalled,
-                    ..
-                } => {
-                    if earliest > *full_entry {
-                        let (new_full_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
-                        let follower_id = *id;
-                        let new_full_response =
-                            (*full_response_at).max(add(new_full_entry, *response_delay)?);
-                        *full_entry = new_full_entry;
-                        *full_response_at = new_full_response;
-                        *stalled = *stalled || new_stalled;
-                        let final_stalled = *stalled;
-                        update_pending_execution(
-                            s,
-                            follower_id,
-                            new_full_entry,
-                            e.config
-                                .time_model
-                                .local_to_exchange_ms(new_full_entry)
-                                .ok(),
-                            new_full_response,
-                            final_stalled,
-                        );
-                        if let Some(pool) = &mut s.worker_pool {
-                            pool.extend(slot, follower_id, new_full_response);
-                        }
-                        propagation.push_back((follower_id, new_full_response));
-                    }
-                }
-                _ => {}
-            }
-            s.events
-                .insert(next_key, ScheduledInternal { context, event });
+    let mut busy_floor = new_response_at;
+    let mut followers: Vec<(u64, (i64, u8, u64), Option<i64>)> = s
+        .events
+        .iter()
+        .filter_map(|(key, scheduled)| {
+            let (id, worker_slot, worker_handover_ms) = worker_event_info(&scheduled.event)?;
+            (worker_slot == Some(slot) && id > root_op_id).then_some((id, *key, worker_handover_ms))
+        })
+        .collect();
+    followers.sort_by_key(|(id, _, _)| *id);
+    for (follower_id, key, handover_ms) in followers {
+        let Some(handover_ms) = handover_ms else {
+            continue;
+        };
+        if let Some(earlier_max) = s
+            .worker_pool
+            .as_ref()
+            .and_then(|pool| pool.max_in_flight_before(slot, follower_id))
+        {
+            busy_floor = busy_floor.max(earlier_max);
         }
+        let earliest = add(busy_floor, handover_ms)?;
+        let Some(scheduled) = s.events.remove(&key) else {
+            continue;
+        };
+        let ScheduledInternal { context, mut event } = scheduled;
+        let mut next_key = key;
+        match &mut event {
+            Internal::Place {
+                response_at,
+                response_delay,
+                stalled,
+                ..
+            }
+            | Internal::Cancel {
+                response_at,
+                response_delay,
+                stalled,
+                ..
+            } => {
+                if earliest > key.0 {
+                    let (new_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                    let new_response = (*response_at).max(add(new_entry, *response_delay)?);
+                    *response_at = new_response;
+                    *stalled = *stalled || new_stalled;
+                    let final_stalled = *stalled;
+                    update_pending_execution(
+                        s,
+                        follower_id,
+                        new_entry,
+                        e.config.time_model.local_to_exchange_ms(new_entry).ok(),
+                        new_response,
+                        final_stalled,
+                    );
+                    if let Some(pool) = &mut s.worker_pool {
+                        pool.extend(slot, follower_id, new_response);
+                    }
+                    busy_floor = busy_floor.max(new_response);
+                    next_key = (new_entry, key.1, key.2);
+                } else {
+                    busy_floor = busy_floor.max(*response_at);
+                }
+            }
+            Internal::CancelPrecheck {
+                full_entry,
+                full_response_at,
+                response_delay,
+                stalled,
+                ..
+            } => {
+                if earliest > *full_entry {
+                    let (new_full_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                    let new_full_response =
+                        (*full_response_at).max(add(new_full_entry, *response_delay)?);
+                    *full_entry = new_full_entry;
+                    *full_response_at = new_full_response;
+                    *stalled = *stalled || new_stalled;
+                    let final_stalled = *stalled;
+                    update_pending_execution(
+                        s,
+                        follower_id,
+                        new_full_entry,
+                        e.config
+                            .time_model
+                            .local_to_exchange_ms(new_full_entry)
+                            .ok(),
+                        new_full_response,
+                        final_stalled,
+                    );
+                    if let Some(pool) = &mut s.worker_pool {
+                        pool.extend(slot, follower_id, new_full_response);
+                    }
+                    busy_floor = busy_floor.max(new_full_response);
+                } else {
+                    busy_floor = busy_floor.max(*full_response_at);
+                }
+            }
+            _ => {}
+        }
+        s.events
+            .insert(next_key, ScheduledInternal { context, event });
     }
     Ok(())
 }
@@ -1780,7 +1754,6 @@ fn enqueue_place(
     let response_delay = s.latency.placement.response.sample(&mut rng);
     let mut entry = add(now, entry_delay)?;
     let mut worker_slot = None;
-    let mut worker_predecessor = None;
     let mut worker_handover_ms = None;
     let mut worker_collision = false;
     if s.worker_pool.is_some() {
@@ -1791,7 +1764,6 @@ fn enqueue_place(
             .acquire(now, entry, &mut worker_rng)
             .map_err(TradingVenueError::Paper)?;
         worker_slot = Some(acquired.slot);
-        worker_predecessor = acquired.predecessor_op_id;
         worker_handover_ms = acquired.handover_ms;
         worker_collision = acquired.worker_collision;
         entry = acquired.entry_ms;
@@ -1826,7 +1798,6 @@ fn enqueue_place(
             stalled,
             worker_collision,
             worker_slot,
-            worker_predecessor,
             worker_handover_ms,
             reply,
         },
@@ -1866,7 +1837,6 @@ fn enqueue_cancel(
         };
     let mut entry = add(now, entry_delay)?;
     let mut worker_slot = None;
-    let mut worker_predecessor = None;
     let mut worker_handover_ms = None;
     let mut worker_collision = false;
     if s.worker_pool.is_some() {
@@ -1877,7 +1847,6 @@ fn enqueue_cancel(
             .acquire(now, entry, &mut worker_rng)
             .map_err(TradingVenueError::Paper)?;
         worker_slot = Some(acquired.slot);
-        worker_predecessor = acquired.predecessor_op_id;
         worker_handover_ms = acquired.handover_ms;
         worker_collision = acquired.worker_collision;
         entry = acquired.entry_ms;
@@ -1929,7 +1898,6 @@ fn enqueue_cancel(
                 fast_entry_delay_ms: fast_entry_delay,
                 fast_response_delay,
                 worker_slot,
-                worker_predecessor,
                 worker_handover_ms,
                 worker_collision,
                 stalled,
@@ -1949,7 +1917,6 @@ fn enqueue_cancel(
             response_delay,
             fast_response_delay,
             worker_slot,
-            worker_predecessor,
             worker_handover_ms,
             entry_delay_ms: entry_delay,
             stalled,

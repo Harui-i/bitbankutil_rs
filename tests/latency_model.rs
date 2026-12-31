@@ -971,3 +971,57 @@ async fn submit_reconciles_overdue_post_before_worker_acquire_for_place_and_canc
     assert_eq!(pending[1]["response_at_ms"], 340);
     let _ = (first, second);
 }
+
+#[tokio::test]
+async fn fast_empty_completion_preserves_worker_dependency_for_later_extension() {
+    let config = PaperLatencyConfig {
+        seed: 19,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency {
+            entry: LatencyDistribution::fixed(10),
+            response: LatencyDistribution::fixed(100),
+            fast_empty: Some(PaperOperationLatency::fixed(1, 1)),
+        },
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, None), config).unwrap();
+    let v = venue.clone();
+    let mut placement_a = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut placement_a).await;
+    let mut cancellation_b = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut cancellation_b).await;
+    let mut placement_c = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut placement_c).await;
+
+    // 空取消Bは1msの先チェック後に2msで早期完了する。
+    venue.process_internal_events(1).unwrap();
+    venue.process_internal_events(2).unwrap();
+    let pending = venue.pending_operations();
+    let placement_c_pending = pending
+        .iter()
+        .find(|operation| operation["kind"] == "place" && operation["effective_local_ms"] == 250)
+        .unwrap();
+    assert_eq!(placement_c_pending["response_at_ms"], 350);
+
+    // Aの遅延実行で応答が300へ伸び、CはB完了後もAとの依存を保って320へ移動する。
+    venue.advance_replay_time(200).unwrap();
+    venue.process_internal_events(200).unwrap();
+    let pending = venue.pending_operations();
+    let placement_a_pending = pending
+        .iter()
+        .find(|operation| operation["kind"] == "place" && operation["effective_local_ms"] == 10)
+        .unwrap();
+    assert_eq!(placement_a_pending["response_at_ms"], 300);
+    let placement_c_pending = pending
+        .iter()
+        .find(|operation| operation["kind"] == "place" && operation["response_at_ms"] == 420)
+        .unwrap();
+    assert_eq!(placement_c_pending["effective_local_ms"], 320);
+    assert_eq!(placement_c_pending["response_at_ms"], 420);
+    let _ = (placement_a, cancellation_b, placement_c);
+}
