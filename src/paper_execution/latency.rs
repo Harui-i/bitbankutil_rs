@@ -1257,9 +1257,6 @@ fn process_events(
                 } => {
                     if pair == e.config.pair && !e.has_cancellable_orders(&pair, &orders) {
                         let fast_response_at = add(executed, fast_response_delay)?;
-                        if let (Some(pool), Some(slot)) = (&mut s.worker_pool, worker_slot) {
-                            pool.shorten(slot, id, fast_response_at);
-                        }
                         record(e, "paper_operation_effective", || {
                             serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
                             "exchange_ms":e.config.time_model.local_to_exchange_ms(executed).ok(),
@@ -1287,6 +1284,15 @@ fn process_events(
                             *pending_stalled = false;
                             *pending_collision = false;
                             *fast_empty = true;
+                        }
+                        if let Some(slot) = worker_slot {
+                            if fast_response_at > full_response_at {
+                                extend_worker_completion(s, e, slot, id, fast_response_at)?;
+                            } else if fast_response_at < full_response_at
+                                && let Some(pool) = &mut s.worker_pool
+                            {
+                                pool.shorten(slot, id, fast_response_at);
+                            }
                         }
                         s.enqueue(
                             fast_response_at,
@@ -1357,9 +1363,6 @@ fn process_events(
                         response_at.max(add(executed, effective_response_delay)?)
                     };
                     if fast_empty {
-                        if let (Some(pool), Some(slot)) = (&mut s.worker_pool, worker_slot) {
-                            pool.shorten(slot, id, response_at);
-                        }
                         if let Some(PendingOperation::Cancel {
                             response,
                             response_delay_ms,
@@ -1370,6 +1373,15 @@ fn process_events(
                             *response = response_at;
                             *response_delay_ms = effective_response_delay;
                             *pending_fast_empty = true;
+                        }
+                        if let Some(slot) = worker_slot {
+                            if response_at > original_response_at {
+                                extend_worker_completion(s, e, slot, id, response_at)?;
+                            } else if response_at < original_response_at
+                                && let Some(pool) = &mut s.worker_pool
+                            {
+                                pool.shorten(slot, id, response_at);
+                            }
                         }
                     } else if response_at > original_response_at
                         && let Some(slot) = worker_slot

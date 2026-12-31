@@ -803,3 +803,119 @@ async fn late_response_delivery_extends_worker_reservation_and_shifts_followers(
     assert_eq!(pending[1]["response_at_ms"], 380);
     let _ = (cancel, follower, next);
 }
+
+#[tokio::test]
+async fn fast_empty_precheck_finishing_later_than_reservation_extends_worker() {
+    let config = PaperLatencyConfig {
+        seed: 16,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency {
+            entry: LatencyDistribution::fixed(100),
+            response: LatencyDistribution::fixed(20),
+            fast_empty: Some(PaperOperationLatency::fixed(10, 200)),
+        },
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+
+    // 新規要求は fast-empty の完了210と引き継ぎ20を待つ。
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, None), config.clone()).unwrap();
+    let v1 = venue.clone();
+    let mut cancel = Box::pin(v1.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut cancel).await;
+    venue.process_internal_events(10).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending[0]["response_at_ms"], 210);
+    assert_eq!(pending[0]["fast_empty"], true);
+    venue.advance_replay_time(120).unwrap();
+    let v2 = venue.clone();
+    let mut next = Box::pin(v2.place_order(sell(100).into()));
+    assert_pending(&mut next).await;
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1]["worker_collision"], true);
+    assert_eq!(pending[1]["effective_local_ms"], 230);
+    assert_eq!(pending[1]["response_at_ms"], 330);
+    let _ = (cancel, next);
+
+    // 既にキューにいた後続も210+handoverへ移動する。
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, None), config).unwrap();
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut cancel).await;
+    let mut follower = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut follower).await;
+    venue.process_internal_events(10).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["response_at_ms"], 210);
+    assert_eq!(pending[1]["effective_local_ms"], 230);
+    assert_eq!(pending[1]["response_at_ms"], 330);
+    let _ = (cancel, follower);
+}
+
+#[tokio::test]
+async fn fast_empty_full_cancel_finishing_later_shifts_queued_followers() {
+    let mut engine = engine(0, 0, None);
+    let order_id = engine.place_order(sell(100)).unwrap().order_id.unwrap();
+    let config = PaperLatencyConfig {
+        seed: 17,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency {
+            entry: LatencyDistribution::fixed(100),
+            response: LatencyDistribution::fixed(20),
+            fast_empty: Some(PaperOperationLatency::fixed(10, 200)),
+        },
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine, config).unwrap();
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![order_id]));
+    assert_pending(&mut cancel).await;
+    let mut follower = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut follower).await;
+
+    // 先のチェックでは注文が残っているため、本来の到着100まで待つ。
+    venue.process_internal_events(10).unwrap();
+    venue.advance_replay_time(50).unwrap();
+    venue
+        .on_market_event(&MarketEvent::Transactions {
+            pair: "btc_jpy".into(),
+            transactions: vec![MarketTrade {
+                transaction_id: 1,
+                executed_at: 40,
+                side: OrderSide::Buy,
+                price: 101.into(),
+                amount: literal("1"),
+            }],
+        })
+        .unwrap();
+    venue.advance_trade_watermark(50).unwrap();
+    venue.process_internal_events(100).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["kind"], "cancel");
+    assert_eq!(pending[0]["response_at_ms"], 300);
+    assert_eq!(pending[0]["fast_empty"], true);
+    assert_eq!(pending[1]["effective_local_ms"], 320);
+    assert_eq!(pending[1]["response_at_ms"], 420);
+
+    venue.advance_replay_time(150).unwrap();
+    let v2 = venue.clone();
+    let mut next = Box::pin(v2.place_order(sell(102).into()));
+    assert_pending(&mut next).await;
+    let pending = venue.pending_operations();
+    assert_eq!(pending[2]["worker_collision"], true);
+    assert_eq!(pending[2]["effective_local_ms"], 440);
+    assert_eq!(pending[2]["response_at_ms"], 540);
+    let _ = (cancel, follower, next);
+}
