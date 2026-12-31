@@ -35,6 +35,9 @@ enum Internal {
         entry_delay_ms: i64,
         stalled: bool,
         worker_collision: bool,
+        worker_slot: Option<usize>,
+        worker_predecessor: Option<u64>,
+        worker_handover_ms: Option<i64>,
         reply: Reply<PlacedOrder>,
     },
     CancelPrecheck {
@@ -48,6 +51,8 @@ enum Internal {
         fast_entry_delay_ms: i64,
         fast_response_delay: i64,
         worker_slot: Option<usize>,
+        worker_predecessor: Option<u64>,
+        worker_handover_ms: Option<i64>,
         worker_collision: bool,
         stalled: bool,
         reply: Reply<CancelOrdersResult>,
@@ -60,6 +65,8 @@ enum Internal {
         response_delay: i64,
         fast_response_delay: Option<i64>,
         worker_slot: Option<usize>,
+        worker_predecessor: Option<u64>,
+        worker_handover_ms: Option<i64>,
         entry_delay_ms: i64,
         stalled: bool,
         worker_collision: bool,
@@ -68,11 +75,13 @@ enum Internal {
     PlaceResponse {
         id: u64,
         result: Result<PlacedOrder, TradingVenueError>,
+        worker_slot: Option<usize>,
         reply: Reply<PlacedOrder>,
     },
     CancelResponse {
         id: u64,
         result: Result<CancelOrdersResult, TradingVenueError>,
+        worker_slot: Option<usize>,
         reply: Reply<CancelOrdersResult>,
     },
     Publish {
@@ -1179,6 +1188,9 @@ fn process_events(
                     entry_delay_ms,
                     stalled,
                     worker_collision,
+                    worker_slot,
+                    worker_predecessor: _,
+                    worker_handover_ms: _,
                     reply,
                 } => {
                     let placement = if requested_without_book {
@@ -1198,6 +1210,13 @@ fn process_events(
                     {
                         *accepted = Some(accepted_id);
                     }
+                    let original_response_at = response_at;
+                    let response_at = response_at.max(add(executed, response_delay)?);
+                    if response_at > original_response_at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, response_at)?;
+                    }
                     record(e, "paper_operation_effective", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
                                     "exchange_ms":e.config.time_model.local_to_exchange_ms(executed).ok(),
@@ -1205,12 +1224,19 @@ fn process_events(
                                     "entry_delay_ms":entry_delay_ms,"response_delay_ms":response_delay,
                                     "stalled":stalled,"worker_collision":worker_collision,"fast_empty":false})
                     });
-                    let response_at = response_at.max(add(executed, response_delay)?);
                     if result.is_ok() {
                         s.publish(e, response_at, id)?;
                         s.enqueue_user_events(e, executed, user_events, true)?;
                     }
-                    s.enqueue(response_at, Internal::PlaceResponse { id, result, reply })?;
+                    s.enqueue(
+                        response_at,
+                        Internal::PlaceResponse {
+                            id,
+                            result,
+                            worker_slot,
+                            reply,
+                        },
+                    )?;
                 }
                 Internal::CancelPrecheck {
                     id,
@@ -1223,6 +1249,8 @@ fn process_events(
                     fast_entry_delay_ms,
                     fast_response_delay,
                     worker_slot,
+                    worker_predecessor,
+                    worker_handover_ms,
                     worker_collision,
                     stalled,
                     reply,
@@ -1265,6 +1293,7 @@ fn process_events(
                             Internal::CancelResponse {
                                 id,
                                 result: Ok(CancelOrdersResult::default()),
+                                worker_slot,
                                 reply,
                             },
                         )?;
@@ -1279,6 +1308,8 @@ fn process_events(
                                 response_delay,
                                 fast_response_delay: Some(fast_response_delay),
                                 worker_slot,
+                                worker_predecessor,
+                                worker_handover_ms,
                                 entry_delay_ms: full_entry_delay_ms,
                                 stalled,
                                 worker_collision,
@@ -1295,6 +1326,8 @@ fn process_events(
                     response_delay,
                     fast_response_delay,
                     worker_slot,
+                    worker_predecessor: _,
+                    worker_handover_ms: _,
                     entry_delay_ms,
                     stalled,
                     worker_collision,
@@ -1317,27 +1350,31 @@ fn process_events(
                     } else {
                         response_delay
                     };
+                    let original_response_at = response_at;
                     let response_at = if fast_empty {
                         add(executed, effective_response_delay)?
                     } else {
                         response_at.max(add(executed, effective_response_delay)?)
                     };
-                    if fast_empty
-                        && let (Some(pool), Some(slot)) = (&mut s.worker_pool, worker_slot)
-                    {
-                        pool.shorten(slot, id, response_at);
-                    }
-                    if fast_empty
-                        && let Some(PendingOperation::Cancel {
+                    if fast_empty {
+                        if let (Some(pool), Some(slot)) = (&mut s.worker_pool, worker_slot) {
+                            pool.shorten(slot, id, response_at);
+                        }
+                        if let Some(PendingOperation::Cancel {
                             response,
                             response_delay_ms,
                             fast_empty: pending_fast_empty,
                             ..
                         }) = s.operations.get_mut(&id)
+                        {
+                            *response = response_at;
+                            *response_delay_ms = effective_response_delay;
+                            *pending_fast_empty = true;
+                        }
+                    } else if response_at > original_response_at
+                        && let Some(slot) = worker_slot
                     {
-                        *response = response_at;
-                        *response_delay_ms = effective_response_delay;
-                        *pending_fast_empty = true;
+                        extend_worker_completion(s, e, slot, id, response_at)?;
                     }
                     record(e, "paper_operation_effective", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
@@ -1348,9 +1385,27 @@ fn process_events(
                     if result.is_ok() && !fast_empty {
                         s.publish(e, response_at, id)?;
                     }
-                    s.enqueue(response_at, Internal::CancelResponse { id, result, reply })?;
+                    s.enqueue(
+                        response_at,
+                        Internal::CancelResponse {
+                            id,
+                            result,
+                            worker_slot,
+                            reply,
+                        },
+                    )?;
                 }
-                Internal::PlaceResponse { id, result, reply } => {
+                Internal::PlaceResponse {
+                    id,
+                    result,
+                    worker_slot,
+                    reply,
+                } => {
+                    if executed > at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, executed)?;
+                    }
                     record(
                         e,
                         "paper_operation_response",
@@ -1359,7 +1414,17 @@ fn process_events(
                     s.operations.remove(&id);
                     reply.send(result, s);
                 }
-                Internal::CancelResponse { id, result, reply } => {
+                Internal::CancelResponse {
+                    id,
+                    result,
+                    worker_slot,
+                    reply,
+                } => {
+                    if executed > at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, executed)?;
+                    }
                     record(e, "paper_operation_response", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
                         "success":result.is_ok(),"meaning":"acceptance_ack","settlement_pending":!e.cancel_at.is_empty()})
@@ -1469,6 +1534,207 @@ fn apply_entry_stall(
     Ok((adjusted_local, true))
 }
 
+fn update_pending_response(s: &mut State, op_id: u64, response_at: i64) {
+    match s.operations.get_mut(&op_id) {
+        Some(PendingOperation::Place { response, .. })
+        | Some(PendingOperation::Cancel { response, .. }) => {
+            *response = (*response).max(response_at);
+        }
+        _ => {}
+    }
+}
+
+fn update_pending_execution(
+    s: &mut State,
+    op_id: u64,
+    effective: i64,
+    exchange: Option<i64>,
+    response: i64,
+    stalled: bool,
+) {
+    match s.operations.get_mut(&op_id) {
+        Some(PendingOperation::Place {
+            effective: pending_effective,
+            exchange: pending_exchange,
+            response: pending_response,
+            stalled: pending_stalled,
+            ..
+        })
+        | Some(PendingOperation::Cancel {
+            effective: pending_effective,
+            exchange: pending_exchange,
+            response: pending_response,
+            stalled: pending_stalled,
+            ..
+        }) => {
+            *pending_effective = effective;
+            *pending_exchange = exchange;
+            *pending_response = response;
+            *pending_stalled = stalled;
+        }
+        _ => {}
+    }
+}
+
+fn worker_linkage(event: &Internal) -> Option<(Option<usize>, Option<u64>, Option<i64>)> {
+    match event {
+        Internal::Place {
+            worker_slot,
+            worker_predecessor,
+            worker_handover_ms,
+            ..
+        }
+        | Internal::Cancel {
+            worker_slot,
+            worker_predecessor,
+            worker_handover_ms,
+            ..
+        }
+        | Internal::CancelPrecheck {
+            worker_slot,
+            worker_predecessor,
+            worker_handover_ms,
+            ..
+        } => Some((*worker_slot, *worker_predecessor, *worker_handover_ms)),
+        _ => None,
+    }
+}
+
+fn extend_worker_completion(
+    s: &mut State,
+    e: &PaperExecutionEngine,
+    slot: usize,
+    root_op_id: u64,
+    new_response_at: i64,
+) -> Result<(), TradingVenueError> {
+    update_pending_response(s, root_op_id, new_response_at);
+    if let Some(pool) = &mut s.worker_pool {
+        pool.extend(slot, root_op_id, new_response_at);
+    }
+    let mut propagation = VecDeque::from([(root_op_id, new_response_at)]);
+    while let Some((predecessor_id, predecessor_response_at)) = propagation.pop_front() {
+        let matching: Vec<((i64, u8, u64), i64)> = s
+            .events
+            .iter()
+            .filter_map(|(key, scheduled)| {
+                let (worker_slot, worker_predecessor, worker_handover_ms) =
+                    worker_linkage(&scheduled.event)?;
+                if worker_slot == Some(slot) && worker_predecessor == Some(predecessor_id) {
+                    worker_handover_ms.map(|handover_ms| (*key, handover_ms))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, handover_ms) in matching {
+            let Some(scheduled) = s.events.remove(&key) else {
+                continue;
+            };
+            let ScheduledInternal { context, mut event } = scheduled;
+            let earliest = add(predecessor_response_at, handover_ms)?;
+            let mut next_key = key;
+            match &mut event {
+                Internal::Place {
+                    id,
+                    response_at,
+                    response_delay,
+                    stalled,
+                    ..
+                } => {
+                    if earliest > key.0 {
+                        let (new_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                        let follower_id = *id;
+                        let new_response = (*response_at).max(add(new_entry, *response_delay)?);
+                        *response_at = new_response;
+                        *stalled = *stalled || new_stalled;
+                        let final_stalled = *stalled;
+                        update_pending_execution(
+                            s,
+                            follower_id,
+                            new_entry,
+                            e.config.time_model.local_to_exchange_ms(new_entry).ok(),
+                            new_response,
+                            final_stalled,
+                        );
+                        if let Some(pool) = &mut s.worker_pool {
+                            pool.extend(slot, follower_id, new_response);
+                        }
+                        propagation.push_back((follower_id, new_response));
+                        next_key = (new_entry, key.1, key.2);
+                    }
+                }
+                Internal::Cancel {
+                    id,
+                    response_at,
+                    response_delay,
+                    stalled,
+                    ..
+                } => {
+                    if earliest > key.0 {
+                        let (new_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                        let follower_id = *id;
+                        let new_response = (*response_at).max(add(new_entry, *response_delay)?);
+                        *response_at = new_response;
+                        *stalled = *stalled || new_stalled;
+                        let final_stalled = *stalled;
+                        update_pending_execution(
+                            s,
+                            follower_id,
+                            new_entry,
+                            e.config.time_model.local_to_exchange_ms(new_entry).ok(),
+                            new_response,
+                            final_stalled,
+                        );
+                        if let Some(pool) = &mut s.worker_pool {
+                            pool.extend(slot, follower_id, new_response);
+                        }
+                        propagation.push_back((follower_id, new_response));
+                        next_key = (new_entry, key.1, key.2);
+                    }
+                }
+                Internal::CancelPrecheck {
+                    id,
+                    full_entry,
+                    full_response_at,
+                    response_delay,
+                    stalled,
+                    ..
+                } => {
+                    if earliest > *full_entry {
+                        let (new_full_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                        let follower_id = *id;
+                        let new_full_response =
+                            (*full_response_at).max(add(new_full_entry, *response_delay)?);
+                        *full_entry = new_full_entry;
+                        *full_response_at = new_full_response;
+                        *stalled = *stalled || new_stalled;
+                        let final_stalled = *stalled;
+                        update_pending_execution(
+                            s,
+                            follower_id,
+                            new_full_entry,
+                            e.config
+                                .time_model
+                                .local_to_exchange_ms(new_full_entry)
+                                .ok(),
+                            new_full_response,
+                            final_stalled,
+                        );
+                        if let Some(pool) = &mut s.worker_pool {
+                            pool.extend(slot, follower_id, new_full_response);
+                        }
+                        propagation.push_back((follower_id, new_full_response));
+                    }
+                }
+                _ => {}
+            }
+            s.events
+                .insert(next_key, ScheduledInternal { context, event });
+        }
+    }
+    Ok(())
+}
+
 fn enqueue_place(
     s: &mut State,
     e: &PaperExecutionEngine,
@@ -1484,6 +1750,8 @@ fn enqueue_place(
     let response_delay = s.latency.placement.response.sample(&mut rng);
     let mut entry = add(now, entry_delay)?;
     let mut worker_slot = None;
+    let mut worker_predecessor = None;
+    let mut worker_handover_ms = None;
     let mut worker_collision = false;
     if s.worker_pool.is_some() {
         let worker_counter = next_counter(&mut s.worker_seq)?;
@@ -1493,6 +1761,8 @@ fn enqueue_place(
             .acquire(now, entry, &mut worker_rng)
             .map_err(TradingVenueError::Paper)?;
         worker_slot = Some(acquired.slot);
+        worker_predecessor = acquired.predecessor_op_id;
+        worker_handover_ms = acquired.handover_ms;
         worker_collision = acquired.worker_collision;
         entry = acquired.entry_ms;
     }
@@ -1525,6 +1795,9 @@ fn enqueue_place(
             entry_delay_ms: entry_delay,
             stalled,
             worker_collision,
+            worker_slot,
+            worker_predecessor,
+            worker_handover_ms,
             reply,
         },
     ) {
@@ -1563,6 +1836,8 @@ fn enqueue_cancel(
         };
     let mut entry = add(now, entry_delay)?;
     let mut worker_slot = None;
+    let mut worker_predecessor = None;
+    let mut worker_handover_ms = None;
     let mut worker_collision = false;
     if s.worker_pool.is_some() {
         let worker_counter = next_counter(&mut s.worker_seq)?;
@@ -1572,6 +1847,8 @@ fn enqueue_cancel(
             .acquire(now, entry, &mut worker_rng)
             .map_err(TradingVenueError::Paper)?;
         worker_slot = Some(acquired.slot);
+        worker_predecessor = acquired.predecessor_op_id;
+        worker_handover_ms = acquired.handover_ms;
         worker_collision = acquired.worker_collision;
         entry = acquired.entry_ms;
     }
@@ -1622,6 +1899,8 @@ fn enqueue_cancel(
                 fast_entry_delay_ms: fast_entry_delay,
                 fast_response_delay,
                 worker_slot,
+                worker_predecessor,
+                worker_handover_ms,
                 worker_collision,
                 stalled,
                 reply,
@@ -1640,6 +1919,8 @@ fn enqueue_cancel(
             response_delay,
             fast_response_delay,
             worker_slot,
+            worker_predecessor,
+            worker_handover_ms,
             entry_delay_ms: entry_delay,
             stalled,
             worker_collision,

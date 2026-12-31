@@ -563,3 +563,243 @@ async fn fast_empty_cancel_shortens_worker_reservation_only_for_latest_operation
     assert_eq!(requested[1].data["effective_local_ms"], 1130);
     let _ = (first_place, cancel, second_place);
 }
+
+#[tokio::test]
+async fn late_post_execution_extends_worker_reservation_for_new_request() {
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("late-post", serde_json::json!({}), records.clone());
+    let config = PaperLatencyConfig {
+        seed: 11,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, Some(recorder)), config).unwrap();
+    let v1 = venue.clone();
+    let mut first = Box::pin(v1.place_order(sell(100).into()));
+    assert_pending(&mut first).await;
+    venue.advance_replay_time(50).unwrap();
+    venue.process_internal_events(50).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["response_at_ms"], 150);
+
+    venue.advance_replay_time(120).unwrap();
+    let v2 = venue.clone();
+    let mut second = Box::pin(v2.place_order(sell(101).into()));
+    assert_pending(&mut second).await;
+    let requested: Vec<ExecutionRecord> = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_requested" && r.data["kind"] == "place")
+        .collect();
+    assert_eq!(requested.len(), 2);
+    assert_eq!(requested[1].data["worker_collision"], true);
+    assert_eq!(requested[1].data["effective_local_ms"], 170);
+    assert_eq!(requested[1].data["response_at_ms"], 270);
+    let _ = (first, second);
+}
+
+#[tokio::test]
+async fn late_post_execution_shifts_queued_and_chained_place_followers() {
+    let records = Records::default();
+    let recorder =
+        ExecutionRecorder::new("late-post-chain", serde_json::json!({}), records.clone());
+    let config = PaperLatencyConfig {
+        seed: 12,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, Some(recorder)), config).unwrap();
+    let v = venue.clone();
+    let mut first = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut first).await;
+    let mut second = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut second).await;
+    let mut third = Box::pin(v.place_order(sell(102).into()));
+    assert_pending(&mut third).await;
+
+    venue.advance_replay_time(50).unwrap();
+    venue.process_internal_events(50).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 3);
+    assert_eq!(pending[0]["response_at_ms"], 150);
+    assert_eq!(pending[1]["effective_local_ms"], 170);
+    assert_eq!(pending[1]["response_at_ms"], 270);
+    assert_eq!(pending[2]["effective_local_ms"], 290);
+    assert_eq!(pending[2]["response_at_ms"], 390);
+
+    for time in [150, 170, 270, 290] {
+        venue.process_internal_events(time).unwrap();
+    }
+    let effective_times: Vec<i64> = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_effective")
+        .map(|r| r.data["local_ms"].as_i64().unwrap())
+        .collect();
+    assert_eq!(effective_times, [50, 170, 290]);
+    let _ = (first, second, third);
+}
+
+#[tokio::test]
+async fn late_cancel_path_shifts_queued_and_chained_followers_with_precheck_fallback() {
+    let records = Records::default();
+    let recorder =
+        ExecutionRecorder::new("late-cancel-chain", serde_json::json!({}), records.clone());
+    let mut engine = engine(0, 0, Some(recorder));
+    let order_id = engine.place_order(sell(100)).unwrap().order_id.unwrap();
+    let config = PaperLatencyConfig {
+        seed: 13,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency {
+            entry: LatencyDistribution::fixed(10),
+            response: LatencyDistribution::fixed(100),
+            fast_empty: Some(PaperOperationLatency::fixed(5, 20)),
+        },
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine, config).unwrap();
+    let v = venue.clone();
+    let mut first_cancel = Box::pin(v.cancel_orders("btc_jpy", vec![order_id]));
+    assert_pending(&mut first_cancel).await;
+    let mut second_cancel = Box::pin(v.cancel_orders("btc_jpy", vec![order_id]));
+    assert_pending(&mut second_cancel).await;
+    let mut follower_place = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut follower_place).await;
+
+    venue.advance_replay_time(50).unwrap();
+    venue.process_internal_events(50).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 3);
+    assert_eq!(pending[0]["kind"], "cancel");
+    assert_eq!(pending[0]["response_at_ms"], 150);
+    assert_eq!(pending[1]["kind"], "cancel");
+    assert_eq!(pending[1]["effective_local_ms"], 170);
+    assert_eq!(pending[1]["response_at_ms"], 270);
+    assert_eq!(pending[2]["kind"], "place");
+    assert_eq!(pending[2]["effective_local_ms"], 290);
+    assert_eq!(pending[2]["response_at_ms"], 390);
+
+    for time in [150, 170, 190, 290] {
+        venue.process_internal_events(time).unwrap();
+    }
+    let effective: Vec<(i64, bool)> = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_effective")
+        .map(|r| {
+            (
+                r.data["local_ms"].as_i64().unwrap(),
+                r.data["fast_empty"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(effective, [(50, false), (170, true), (290, false)]);
+    let _ = (first_cancel, second_cancel, follower_place);
+}
+
+#[tokio::test]
+async fn late_response_delivery_extends_worker_reservation_and_shifts_followers() {
+    // PlaceResponse が遅れて実行された場合。
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new(
+        "late-place-response",
+        serde_json::json!({}),
+        records.clone(),
+    );
+    let config = PaperLatencyConfig {
+        seed: 14,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, Some(recorder)), config).unwrap();
+    let v1 = venue.clone();
+    let mut first = Box::pin(v1.place_order(sell(100).into()));
+    assert_pending(&mut first).await;
+    venue.process_internal_events(10).unwrap();
+    let v2 = venue.clone();
+    let mut follower = Box::pin(v2.place_order(sell(101).into()));
+    assert_pending(&mut follower).await;
+    venue.advance_replay_time(140).unwrap();
+    venue.process_internal_events(140).unwrap();
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["effective_local_ms"], 160);
+    assert_eq!(pending[0]["response_at_ms"], 260);
+
+    let v3 = venue.clone();
+    let mut next = Box::pin(v3.place_order(sell(102).into()));
+    assert_pending(&mut next).await;
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1]["worker_collision"], true);
+    assert_eq!(pending[1]["effective_local_ms"], 280);
+    assert_eq!(pending[1]["response_at_ms"], 380);
+    let _ = (first, follower, next);
+
+    // CancelResponse が遅れて実行された場合。
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new(
+        "late-cancel-response",
+        serde_json::json!({}),
+        records.clone(),
+    );
+    let config = PaperLatencyConfig {
+        seed: 15,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+    let venue2 = PaperTradingVenue::with_latency(engine(0, 0, Some(recorder)), config).unwrap();
+    let v1 = venue2.clone();
+    let mut cancel = Box::pin(v1.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut cancel).await;
+    venue2.process_internal_events(10).unwrap();
+    let v2 = venue2.clone();
+    let mut follower = Box::pin(v2.place_order(sell(100).into()));
+    assert_pending(&mut follower).await;
+    venue2.advance_replay_time(140).unwrap();
+    venue2.process_internal_events(140).unwrap();
+    let pending = venue2.pending_operations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["effective_local_ms"], 160);
+    assert_eq!(pending[0]["response_at_ms"], 260);
+
+    let v3 = venue2.clone();
+    let mut next = Box::pin(v3.place_order(sell(101).into()));
+    assert_pending(&mut next).await;
+    let pending = venue2.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1]["worker_collision"], true);
+    assert_eq!(pending[1]["effective_local_ms"], 280);
+    assert_eq!(pending[1]["response_at_ms"], 380);
+    let _ = (cancel, follower, next);
+}
