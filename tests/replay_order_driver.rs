@@ -363,10 +363,7 @@ async fn same_ms_market_inputs_register_before_due_order_activation() {
     let venue = PaperTradingVenue::with_latency(
         engine,
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 100,
-                response_ms: 0,
-            },
+            placement: PaperOperationLatency::fixed(100, 0),
             ..Default::default()
         },
     )

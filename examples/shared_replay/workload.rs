@@ -174,10 +174,7 @@ async fn run_case(
     let venue = PaperTradingVenue::with_latency(
         engine,
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 0,
-                response_ms: case.response_ms,
-            },
+            placement: PaperOperationLatency::fixed(0, case.response_ms),
             ..Default::default()
         },
     )

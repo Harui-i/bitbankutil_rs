@@ -179,7 +179,7 @@ pub enum PaperExecutionError {
 }
 
 /// 確定境界と未確定状態。issuesがある評価は正常な損益として扱わない。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct PaperSettlementStatus {
     pub execution_model: &'static str,
     pub simulation: Option<crate::simulation::SimulationConfig>,
@@ -595,6 +595,16 @@ impl PaperExecutionEngine {
             });
         }
         result
+    }
+
+    /// 指定注文のうち、このペアで取消可能な注文が残っているかを返す。
+    pub(super) fn has_cancellable_orders(&self, pair: &str, order_ids: &[OrderId]) -> bool {
+        order_ids.iter().any(|id| {
+            self.open_orders
+                .get(id)
+                .is_some_and(|order| order.pair == pair)
+                && !self.cancel_at.contains_key(id)
+        })
     }
 
     fn exchange_now_ms(&self) -> Result<i64, PaperExecutionError> {
@@ -1321,8 +1331,11 @@ impl PaperExecutionEngine {
 
 mod latency;
 pub use latency::{
-    OwnedPaperExecution, PaperDiagnosticSnapshot, PaperDiagnostics, PaperLatencyConfig,
-    PaperOperationLatency, PaperTradingVenue,
+    AdaptiveMinuteStallConfig, DepthStallEstimator, DeterministicRng, LatencyDistribution,
+    MinuteStallModel, MinuteStallWindow, OwnedPaperExecution, PaperCancellationLatency,
+    PaperDiagnosticSnapshot, PaperDiagnostics, PaperLatencyConfig, PaperOperationLatency,
+    PaperTradingVenue, PostWorkerPool, WeightedLatencyDistribution, WorkerPoolConfig,
+    apply_minute_stall,
 };
 mod queue;
 pub use queue::{

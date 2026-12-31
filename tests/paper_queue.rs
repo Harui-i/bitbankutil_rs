@@ -346,10 +346,7 @@ async fn post_only_is_checked_at_effective_time_and_rejection_arrives_after_resp
     let venue = PaperTradingVenue::with_latency(
         e,
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 100,
-                response_ms: 20,
-            },
+            placement: PaperOperationLatency::fixed(100, 20),
             ..Default::default()
         },
     )

@@ -286,23 +286,12 @@ impl<V: TradingVenue> BotStrategy<V> for LocalBookStrategy {
 #[tokio::test]
 async fn simulated_user_events_track_full_lifecycle_rebate_latency_and_clock_offset() {
     let latency = PaperLatencyConfig {
-        placement: PaperOperationLatency {
-            entry_ms: 10,
-            response_ms: 35,
-        },
-        cancellation: PaperOperationLatency {
-            entry_ms: 15,
-            response_ms: 25,
-        },
-        orders_query: PaperOperationLatency {
-            entry_ms: 5,
-            response_ms: 5,
-        },
-        balances_query: PaperOperationLatency {
-            entry_ms: 5,
-            response_ms: 5,
-        },
-        notification_ms: 20,
+        placement: PaperOperationLatency::fixed(10, 35),
+        cancellation: PaperCancellationLatency::fixed(15, 25),
+        orders_query: PaperOperationLatency::fixed(5, 5),
+        balances_query: PaperOperationLatency::fixed(5, 5),
+        notification: LatencyDistribution::fixed(20),
+        ..Default::default()
     };
     let config = SimulationConfig { lookahead_ms: 100 };
 
@@ -329,7 +318,7 @@ async fn simulated_user_events_track_full_lifecycle_rebate_latency_and_clock_off
         let observed = Arc::new(Mutex::new(Vec::new()));
         let strategy = LocalBookStrategy::new("eth_jpy", observed.clone());
         let engine = paper_engine("eth_jpy", delta, literal("0"), literal("1000"), None);
-        let venue = PaperTradingVenue::with_latency(engine, latency)
+        let venue = PaperTradingVenue::with_latency(engine, latency.clone())
             .unwrap()
             .with_simulation_config(config)
             .unwrap()
@@ -351,7 +340,7 @@ async fn simulated_user_events_track_full_lifecycle_rebate_latency_and_clock_off
         // Cancel: OrderUpdated(CanceledPartiallyFilled) + BalanceUpdated
         assert_eq!(events.len(), 12, "events={events:#?}");
 
-        // 1つ目の発注: t=100 で要求 -> t=110 で有効化 -> notification_ms=20 -> t=130 で通知準備。
+        // 1つ目の発注: t=100 で要求 -> t=110 で有効化 -> notification=20 -> t=130 で通知準備。
         // ただし戦略は2件目発注 (100+45=145 で開始 -> 190 完了) まで handle_event を抜けないため、
         // 配送時刻自体は handler 完了時の 190ms となる。
         assert!(matches!(
@@ -371,7 +360,7 @@ async fn simulated_user_events_track_full_lifecycle_rebate_latency_and_clock_off
             UserEvent::BalanceUpdated(b) if b[0].asset == "jpy" && b[0].locked_amount == literal("450")
         ));
 
-        // 公開約定は発生時刻 200ms、notification_ms=20 -> 220ms で戦略へ配送。
+        // 公開約定は発生時刻 200ms、notification=20 -> 220ms で戦略へ配送。
         // 公開約定の戦略向け配送(210ms)より後、かつ 200+20=220ms で確定通知される。
         assert_eq!(events[4].0, 220);
         let UserEvent::Trade(t1) = &events[4].1 else {
@@ -417,8 +406,8 @@ async fn simulated_user_events_track_full_lifecycle_rebate_latency_and_clock_off
             literal("1.5")
         );
 
-        // 220ms で Order 2 を取消要求 -> entry_ms=15 -> 235ms で有効化・確定 ->
-        // notification_ms=20 -> 255ms で通知、ただし cancel response は 235+25=260ms なので 260ms で配送。
+        // 220ms で Order 2 を取消要求 -> entry=15 -> 235ms で有効化・確定 ->
+        // notification=20 -> 255ms で通知、ただし cancel response は 235+25=260ms なので 260ms で配送。
         assert_eq!(events[10].0, 260);
         let UserEvent::OrderUpdated(u_cancel) = &events[10].1 else {
             panic!("expected CanceledPartiallyFilled order update");
@@ -496,7 +485,7 @@ async fn simulated_user_events_track_full_lifecycle_rebate_latency_and_clock_off
 #[tokio::test]
 async fn end_time_before_user_notification_leaves_pending_operation_and_marks_incomplete() {
     let latency = PaperLatencyConfig {
-        notification_ms: 50,
+        notification: LatencyDistribution::fixed(50),
         ..Default::default()
     };
     let config = SimulationConfig { lookahead_ms: 100 };
@@ -548,7 +537,7 @@ async fn end_time_before_user_notification_leaves_pending_operation_and_marks_in
         .unwrap()
         .with_user_events();
     let mut runner = BotRunner::new(PlaceOnce(observed.clone(), false), venue);
-    // 約定は 150ms、notification_ms=50 なので約定通知は 200ms 予定。180ms で打ち切る。
+    // 約定は 150ms、notification=50 なので約定通知は 200ms 予定。180ms で打ち切る。
     let report = compiled
         .run(
             &mut runner,

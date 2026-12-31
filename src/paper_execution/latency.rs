@@ -2,46 +2,26 @@
 use super::*;
 use std::task::Waker;
 use tokio::sync::oneshot;
+mod model;
+mod owned;
 mod query;
+mod stall;
+mod worker;
+pub use model::{
+    AdaptiveMinuteStallConfig, DeterministicRng, LatencyDistribution, MinuteStallModel,
+    MinuteStallWindow, PaperCancellationLatency, PaperLatencyConfig, PaperOperationLatency,
+    WeightedLatencyDistribution, WorkerPoolConfig,
+};
 use query::{Endpoint, QueryEvent};
+pub use stall::{DepthStallEstimator, apply_minute_stall};
+pub use worker::PostWorkerPool;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PaperOperationLatency {
-    pub entry_ms: i64,
-    pub response_ms: i64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PaperLatencyConfig {
-    pub placement: PaperOperationLatency,
-    pub cancellation: PaperOperationLatency,
-    pub orders_query: PaperOperationLatency,
-    pub balances_query: PaperOperationLatency,
-    /// 内部取引所の状態変化からローカル通知までの遅延。
-    pub notification_ms: i64,
-}
-
-impl PaperLatencyConfig {
-    fn validate(self) -> Result<(), PaperExecutionError> {
-        if [
-            self.placement.entry_ms,
-            self.placement.response_ms,
-            self.cancellation.entry_ms,
-            self.cancellation.response_ms,
-            self.orders_query.entry_ms,
-            self.orders_query.response_ms,
-            self.balances_query.entry_ms,
-            self.balances_query.response_ms,
-            self.notification_ms,
-        ]
-        .into_iter()
-        .any(|v| v < 0)
-        {
-            return Err(PaperExecutionError::InvalidClock);
-        }
-        Ok(())
-    }
-}
+const PLACE_STREAM_TAG: u64 = 0x504C_4143;
+const CANCEL_STREAM_TAG: u64 = 0x4341_4E43;
+const ORDERS_QUERY_STREAM_TAG: u64 = 0x4F52_4452;
+const BALANCES_QUERY_STREAM_TAG: u64 = 0x4241_4C43;
+const NOTIFICATION_STREAM_TAG: u64 = 0x4E4F_5449;
+const WORKER_STREAM_TAG: u64 = 0x574F_524B;
 
 #[derive(Debug)]
 enum Internal {
@@ -51,23 +31,54 @@ enum Internal {
         order: DesiredLimitOrder,
         requested_without_book: bool,
         response_at: i64,
+        response_delay: i64,
+        entry_delay_ms: i64,
+        stalled: bool,
+        worker_collision: bool,
+        worker_slot: Option<usize>,
+        worker_handover_ms: Option<i64>,
         reply: Reply<PlacedOrder>,
+    },
+    CancelPrecheck {
+        id: u64,
+        pair: String,
+        orders: Vec<OrderId>,
+        full_entry: i64,
+        full_response_at: i64,
+        response_delay: i64,
+        full_entry_delay_ms: i64,
+        fast_entry_delay_ms: i64,
+        fast_response_delay: i64,
+        worker_slot: Option<usize>,
+        worker_handover_ms: Option<i64>,
+        worker_collision: bool,
+        stalled: bool,
+        reply: Reply<CancelOrdersResult>,
     },
     Cancel {
         id: u64,
         pair: String,
         orders: Vec<OrderId>,
         response_at: i64,
+        response_delay: i64,
+        fast_response_delay: Option<i64>,
+        worker_slot: Option<usize>,
+        worker_handover_ms: Option<i64>,
+        entry_delay_ms: i64,
+        stalled: bool,
+        worker_collision: bool,
         reply: Reply<CancelOrdersResult>,
     },
     PlaceResponse {
         id: u64,
         result: Result<PlacedOrder, TradingVenueError>,
+        worker_slot: Option<usize>,
         reply: Reply<PlacedOrder>,
     },
     CancelResponse {
         id: u64,
         result: Result<CancelOrdersResult, TradingVenueError>,
+        worker_slot: Option<usize>,
         reply: Reply<CancelOrdersResult>,
     },
     Publish {
@@ -95,6 +106,10 @@ enum PendingOperation {
         response: i64,
         order: DesiredLimitOrder,
         accepted: Option<Option<OrderId>>,
+        entry_delay_ms: i64,
+        response_delay_ms: i64,
+        stalled: bool,
+        worker_collision: bool,
     },
     Cancel {
         id: u64,
@@ -103,6 +118,11 @@ enum PendingOperation {
         exchange: Option<i64>,
         response: i64,
         orders: Vec<OrderId>,
+        entry_delay_ms: i64,
+        response_delay_ms: i64,
+        stalled: bool,
+        worker_collision: bool,
+        fast_empty: bool,
     },
     Query {
         id: u64,
@@ -112,6 +132,8 @@ enum PendingOperation {
         sample: i64,
         response: i64,
         sampled: Option<i64>,
+        entry_delay_ms: i64,
+        response_delay_ms: i64,
     },
 }
 impl PendingOperation {
@@ -125,8 +147,12 @@ impl PendingOperation {
                 response,
                 order,
                 accepted,
+                entry_delay_ms,
+                response_delay_ms,
+                stalled,
+                worker_collision,
             } => {
-                let mut value = serde_json::json!({"id":id,"kind":"place","requested_at_ms":requested,"effective_local_ms":effective,"effective_exchange_ms":exchange,"response_at_ms":response,"order":order});
+                let mut value = serde_json::json!({"id":id,"kind":"place","requested_at_ms":requested,"effective_local_ms":effective,"effective_exchange_ms":exchange,"response_at_ms":response,"order":order,"entry_delay_ms":entry_delay_ms,"response_delay_ms":response_delay_ms,"stalled":stalled,"worker_collision":worker_collision,"fast_empty":false});
                 if let Some(accepted) = accepted {
                     value["order_id"] = serde_json::json!(accepted);
                     value["phase"] = serde_json::json!("awaiting_response");
@@ -140,8 +166,13 @@ impl PendingOperation {
                 exchange,
                 response,
                 orders,
+                entry_delay_ms,
+                response_delay_ms,
+                stalled,
+                worker_collision,
+                fast_empty,
             } => {
-                serde_json::json!({"id":id,"kind":"cancel","requested_at_ms":requested,"effective_local_ms":effective,"effective_exchange_ms":exchange,"response_at_ms":response,"orders":orders})
+                serde_json::json!({"id":id,"kind":"cancel","requested_at_ms":requested,"effective_local_ms":effective,"effective_exchange_ms":exchange,"response_at_ms":response,"orders":orders,"entry_delay_ms":entry_delay_ms,"response_delay_ms":response_delay_ms,"stalled":stalled,"worker_collision":worker_collision,"fast_empty":fast_empty})
             }
             Self::Query {
                 id,
@@ -151,8 +182,10 @@ impl PendingOperation {
                 sample,
                 response,
                 sampled,
+                entry_delay_ms,
+                response_delay_ms,
             } => {
-                let mut value = serde_json::json!({"id":id,"kind":kind,"pair":pair,"requested_at_ms":requested,"sample_at_ms":sample,"response_at_ms":response,"phase":if sampled.is_some(){"awaiting_response"}else{"awaiting_sample"}});
+                let mut value = serde_json::json!({"id":id,"kind":kind,"pair":pair,"requested_at_ms":requested,"sample_at_ms":sample,"response_at_ms":response,"entry_delay_ms":entry_delay_ms,"response_delay_ms":response_delay_ms,"stalled":false,"worker_collision":false,"fast_empty":false,"phase":if sampled.is_some(){"awaiting_response"}else{"awaiting_sample"}});
                 if let Some(sampled) = sampled {
                     value["sampled_at_ms"] = serde_json::json!(sampled);
                 }
@@ -182,10 +215,23 @@ pub(super) struct State {
     worker_running: bool,
     managed_replay: bool,
     notify: Arc<tokio::sync::Notify>,
+    place_seq: u64,
+    cancel_seq: u64,
+    orders_query_seq: u64,
+    balances_query_seq: u64,
+    notification_seq: u64,
+    worker_seq: u64,
+    stall_estimator: Option<DepthStallEstimator>,
+    worker_pool: Option<PostWorkerPool>,
 }
 
 impl State {
     fn new(engine: &PaperExecutionEngine, latency: PaperLatencyConfig) -> Self {
+        let stall_estimator = match &latency.minute_stall {
+            MinuteStallModel::Adaptive(config) => Some(DepthStallEstimator::new(config.clone())),
+            MinuteStallModel::None | MinuteStallModel::Fixed(_) => None,
+        };
+        let worker_pool = latency.post_worker_pool.as_ref().map(PostWorkerPool::new);
         Self {
             latency,
             simulation: Default::default(),
@@ -204,7 +250,36 @@ impl State {
             worker_running: false,
             managed_replay: false,
             notify: Arc::new(tokio::sync::Notify::new()),
+            place_seq: 0,
+            cancel_seq: 0,
+            orders_query_seq: 0,
+            balances_query_seq: 0,
+            notification_seq: 0,
+            worker_seq: 0,
+            stall_estimator,
+            worker_pool,
         }
+    }
+    fn stall_window(&self) -> Option<MinuteStallWindow> {
+        match &self.latency.minute_stall {
+            MinuteStallModel::None => None,
+            MinuteStallModel::Fixed(window) => Some(*window),
+            MinuteStallModel::Adaptive(_) => self
+                .stall_estimator
+                .as_ref()
+                .and_then(DepthStallEstimator::current_window),
+        }
+    }
+    fn observe_depth(&mut self, exchange_ms: i64, is_diff: bool) {
+        if let Some(estimator) = &mut self.stall_estimator {
+            estimator.observe(exchange_ms, is_diff);
+        }
+    }
+    fn sample_notification_delay(&mut self) -> Result<i64, TradingVenueError> {
+        let counter = next_counter(&mut self.notification_seq)?;
+        let mut rng =
+            DeterministicRng::for_stream(self.latency.seed, NOTIFICATION_STREAM_TAG, counter);
+        Ok(self.latency.notification.sample(&mut rng))
     }
     fn pending_notification_count(&self) -> usize {
         self.events
@@ -220,7 +295,7 @@ impl State {
     }
     fn settlement_status(&self, engine: &PaperExecutionEngine) -> PaperSettlementStatus {
         let mut status = engine.settlement_status();
-        status.latency_model = self.latency;
+        status.latency_model = self.latency.clone();
         status.simulation = self.simulation_active.then_some(self.simulation);
         status.pending_operation_details = self
             .operations
@@ -240,7 +315,9 @@ impl State {
             (
                 at,
                 match &event {
-                    Internal::Place { .. } | Internal::Cancel { .. } => 0,
+                    Internal::Place { .. }
+                    | Internal::Cancel { .. }
+                    | Internal::CancelPrecheck { .. } => 0,
                     Internal::Query(QueryEvent::Sample { .. }) => 1,
                     _ => 2,
                 },
@@ -278,7 +355,8 @@ impl State {
         engine: &PaperExecutionEngine,
         now: i64,
     ) -> Result<(), TradingVenueError> {
-        let at = add(now, self.latency.notification_ms)?;
+        let delay = self.sample_notification_delay()?;
+        let at = add(now, delay)?;
         if at <= now
             && self.publication_floor <= now
             && !self
@@ -308,7 +386,8 @@ impl State {
         if !self.user_events_enabled || events.is_empty() {
             return Ok(());
         }
-        let at = add(now, self.latency.notification_ms)?.max(self.user_notification_floor);
+        let delay = self.sample_notification_delay()?;
+        let at = add(now, delay)?.max(self.user_notification_floor);
         self.user_notification_floor = at;
         if !defer_to_queue
             && at <= now
@@ -363,6 +442,12 @@ fn local_now(engine: &PaperExecutionEngine) -> Result<i64, TradingVenueError> {
 fn add(time: i64, delay: i64) -> Result<i64, TradingVenueError> {
     time.checked_add(delay)
         .ok_or(TradingVenueError::Paper(PaperExecutionError::InvalidClock))
+}
+fn next_counter(counter: &mut u64) -> Result<u64, TradingVenueError> {
+    *counter = counter
+        .checked_add(1)
+        .ok_or(TradingVenueError::Paper(PaperExecutionError::InvalidClock))?;
+    Ok(*counter)
 }
 fn record(engine: &PaperExecutionEngine, kind: &str, data: impl FnOnce() -> serde_json::Value) {
     if let Some(r) = &engine.recorder {
@@ -480,12 +565,12 @@ impl PaperTradingVenue {
         latency: PaperLatencyConfig,
     ) -> Result<Self, PaperExecutionError> {
         latency.validate()?;
-        let state = Arc::new(Mutex::new(State::new(&engine, latency)));
-        engine.venue_state = Some(state.clone());
         record(&engine, "paper_latency_model", || {
             serde_json::json!({"latency":latency,
             "local_view":"ordered_notifications", "cancel_response":"acceptance_ack"})
         });
+        let state = Arc::new(Mutex::new(State::new(&engine, latency)));
+        engine.venue_state = Some(state.clone());
         Ok(Self {
             engine: Arc::new(Mutex::new(engine)),
             state,
@@ -532,12 +617,12 @@ impl PaperTradingVenue {
     }
 
     pub fn latency_config(&self) -> PaperLatencyConfig {
-        self.state.lock().unwrap().latency
+        self.state.lock().unwrap().latency.clone()
     }
 
     /// Private Stream 相当の模擬ユーザーイベント（`BotEvent::User`）の push 配信を有効にする。
     ///
-    /// 注文受付・約定・取消・残高変化が `PaperLatencyConfig::notification_ms` に従って
+    /// 注文受付・約定・取消・残高変化が `PaperLatencyConfig::notification` に従って
     /// `BotRunner` / `BitbankBotBuilder` 経由で戦略へ配送される。
     /// 戦略用の `strategy_view()` から呼んでも効果はない。
     pub fn with_user_events(self) -> Self {
@@ -678,10 +763,14 @@ impl PaperTradingVenue {
                 .state
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
-            let engine = self
+            let mut engine = self
                 .engine
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
+            if !state.managed_replay {
+                let now = local_now(&engine)?;
+                process_events(&mut state, &mut engine, now)?;
+            }
             enqueue_place(&mut state, &engine, order, Reply::Async(tx))?;
         }
         self.drive_now()?;
@@ -700,10 +789,14 @@ impl PaperTradingVenue {
                 .state
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
-            let engine = self
+            let mut engine = self
                 .engine
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
+            if !state.managed_replay {
+                let now = local_now(&engine)?;
+                process_events(&mut state, &mut engine, now)?;
+            }
             enqueue_cancel(&mut state, &engine, pair, orders, Reply::Async(tx))?;
         }
         self.drive_now()?;
@@ -1041,6 +1134,12 @@ impl PaperTradingVenue {
                         .then(|| snapshot(engine));
                 },
             );
+            if let MarketEvent::DepthUpdated { pair, depth } = event
+                && pair == &e.config.pair
+                && depth.is_complete()
+            {
+                s.observe_depth(depth.last_timestamp(), depth.is_diff());
+            }
             let now = local_now(&e)?;
             if before.is_some_and(|before| snapshot(&e) != before) {
                 s.publish_market(&e, now)?;
@@ -1090,6 +1189,12 @@ fn process_events(
                     order,
                     requested_without_book,
                     response_at,
+                    response_delay,
+                    entry_delay_ms,
+                    stalled,
+                    worker_collision,
+                    worker_slot,
+                    worker_handover_ms: _,
                     reply,
                 } => {
                     let placement = if requested_without_book {
@@ -1109,24 +1214,130 @@ fn process_events(
                     {
                         *accepted = Some(accepted_id);
                     }
+                    let original_response_at = response_at;
+                    let response_at = response_at.max(add(executed, response_delay)?);
+                    if response_at > original_response_at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, response_at)?;
+                    }
                     record(e, "paper_operation_effective", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
                                     "exchange_ms":e.config.time_model.local_to_exchange_ms(executed).ok(),
-                                    "order_id":accepted_id,"effective_exchange_ms":accepted_id.and_then(|id|e.effective_after.get(&id).copied()),"success":result.is_ok()})
+                                    "order_id":accepted_id,"effective_exchange_ms":accepted_id.and_then(|id|e.effective_after.get(&id).copied()),"success":result.is_ok(),
+                                    "entry_delay_ms":entry_delay_ms,"response_delay_ms":response_delay,
+                                    "stalled":stalled,"worker_collision":worker_collision,"fast_empty":false})
                     });
-                    let response_at =
-                        response_at.max(add(executed, s.latency.placement.response_ms)?);
                     if result.is_ok() {
                         s.publish(e, response_at, id)?;
                         s.enqueue_user_events(e, executed, user_events, true)?;
                     }
-                    s.enqueue(response_at, Internal::PlaceResponse { id, result, reply })?;
+                    s.enqueue(
+                        response_at,
+                        Internal::PlaceResponse {
+                            id,
+                            result,
+                            worker_slot,
+                            reply,
+                        },
+                    )?;
+                }
+                Internal::CancelPrecheck {
+                    id,
+                    pair,
+                    orders,
+                    full_entry,
+                    full_response_at,
+                    response_delay,
+                    full_entry_delay_ms,
+                    fast_entry_delay_ms,
+                    fast_response_delay,
+                    worker_slot,
+                    worker_handover_ms,
+                    worker_collision,
+                    stalled,
+                    reply,
+                } => {
+                    if pair == e.config.pair && !e.has_cancellable_orders(&pair, &orders) {
+                        let fast_response_at = add(executed, fast_response_delay)?;
+                        record(e, "paper_operation_effective", || {
+                            serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
+                            "exchange_ms":e.config.time_model.local_to_exchange_ms(executed).ok(),
+                            "success":true,"fast_empty":true,"worker_collision":false,
+                            "stalled":false,"entry_delay_ms":fast_entry_delay_ms,
+                            "response_delay_ms":fast_response_delay})
+                        });
+                        if let Some(PendingOperation::Cancel {
+                            effective,
+                            exchange,
+                            response,
+                            entry_delay_ms,
+                            response_delay_ms,
+                            stalled: pending_stalled,
+                            worker_collision: pending_collision,
+                            fast_empty,
+                            ..
+                        }) = s.operations.get_mut(&id)
+                        {
+                            *effective = executed;
+                            *exchange = e.config.time_model.local_to_exchange_ms(executed).ok();
+                            *response = fast_response_at;
+                            *entry_delay_ms = fast_entry_delay_ms;
+                            *response_delay_ms = fast_response_delay;
+                            *pending_stalled = false;
+                            *pending_collision = false;
+                            *fast_empty = true;
+                        }
+                        if let Some(slot) = worker_slot {
+                            if fast_response_at > full_response_at {
+                                extend_worker_completion(s, e, slot, id, fast_response_at)?;
+                            } else if fast_response_at < full_response_at
+                                && let Some(pool) = &mut s.worker_pool
+                            {
+                                pool.shorten(slot, id, fast_response_at);
+                            }
+                        }
+                        s.enqueue(
+                            fast_response_at,
+                            Internal::CancelResponse {
+                                id,
+                                result: Ok(CancelOrdersResult::default()),
+                                worker_slot,
+                                reply,
+                            },
+                        )?;
+                    } else {
+                        s.enqueue(
+                            full_entry.max(executed),
+                            Internal::Cancel {
+                                id,
+                                pair,
+                                orders,
+                                response_at: full_response_at,
+                                response_delay,
+                                fast_response_delay: Some(fast_response_delay),
+                                worker_slot,
+                                worker_handover_ms,
+                                entry_delay_ms: full_entry_delay_ms,
+                                stalled,
+                                worker_collision,
+                                reply,
+                            },
+                        )?;
+                    }
                 }
                 Internal::Cancel {
                     id,
                     pair,
                     orders,
                     response_at,
+                    response_delay,
+                    fast_response_delay,
+                    worker_slot,
+                    worker_handover_ms: _,
+                    entry_delay_ms,
+                    stalled,
+                    worker_collision,
                     reply,
                 } => {
                     let result = if pair != e.config.pair {
@@ -1139,32 +1350,109 @@ fn process_events(
                     } else {
                         Ok(e.cancel_orders(&pair, orders))
                     };
+                    let fast_empty = fast_response_delay.is_some()
+                        && matches!(&result, Ok(result) if result.orders.is_empty());
+                    let effective_response_delay = if fast_empty {
+                        fast_response_delay.unwrap()
+                    } else {
+                        response_delay
+                    };
+                    let original_response_at = response_at;
+                    let response_at = if fast_empty {
+                        add(executed, effective_response_delay)?
+                    } else {
+                        response_at.max(add(executed, effective_response_delay)?)
+                    };
+                    if fast_empty {
+                        if let Some(PendingOperation::Cancel {
+                            response,
+                            response_delay_ms,
+                            fast_empty: pending_fast_empty,
+                            ..
+                        }) = s.operations.get_mut(&id)
+                        {
+                            *response = response_at;
+                            *response_delay_ms = effective_response_delay;
+                            *pending_fast_empty = true;
+                        }
+                        if let Some(slot) = worker_slot {
+                            if response_at > original_response_at {
+                                extend_worker_completion(s, e, slot, id, response_at)?;
+                            } else if response_at < original_response_at
+                                && let Some(pool) = &mut s.worker_pool
+                            {
+                                pool.shorten(slot, id, response_at);
+                            }
+                        }
+                    } else if response_at > original_response_at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, response_at)?;
+                    }
                     record(e, "paper_operation_effective", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
-                        "exchange_ms":e.config.time_model.local_to_exchange_ms(executed).ok(),"success":result.is_ok()})
+                        "exchange_ms":e.config.time_model.local_to_exchange_ms(executed).ok(),"success":result.is_ok(),
+                        "entry_delay_ms":entry_delay_ms,"response_delay_ms":effective_response_delay,
+                        "stalled":stalled,"worker_collision":worker_collision,"fast_empty":fast_empty})
                     });
-                    let response_at =
-                        response_at.max(add(executed, s.latency.cancellation.response_ms)?);
-                    if result.is_ok() {
+                    if result.is_ok() && !fast_empty {
                         s.publish(e, response_at, id)?;
                     }
-                    s.enqueue(response_at, Internal::CancelResponse { id, result, reply })?;
+                    s.enqueue(
+                        response_at,
+                        Internal::CancelResponse {
+                            id,
+                            result,
+                            worker_slot,
+                            reply,
+                        },
+                    )?;
                 }
-                Internal::PlaceResponse { id, result, reply } => {
+                Internal::PlaceResponse {
+                    id,
+                    result,
+                    worker_slot,
+                    reply,
+                } => {
+                    if executed > at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, executed)?;
+                    }
                     record(
                         e,
                         "paper_operation_response",
                         || serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,"success":result.is_ok()}),
                     );
                     s.operations.remove(&id);
+                    if let Some(slot) = worker_slot
+                        && let Some(pool) = &mut s.worker_pool
+                    {
+                        pool.complete(slot, id);
+                    }
                     reply.send(result, s);
                 }
-                Internal::CancelResponse { id, result, reply } => {
+                Internal::CancelResponse {
+                    id,
+                    result,
+                    worker_slot,
+                    reply,
+                } => {
+                    if executed > at
+                        && let Some(slot) = worker_slot
+                    {
+                        extend_worker_completion(s, e, slot, id, executed)?;
+                    }
                     record(e, "paper_operation_response", || {
                         serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,
                         "success":result.is_ok(),"meaning":"acceptance_ack","settlement_pending":!e.cancel_at.is_empty()})
                     });
                     s.operations.remove(&id);
+                    if let Some(slot) = worker_slot
+                        && let Some(pool) = &mut s.worker_pool
+                    {
+                        pool.complete(slot, id);
+                    }
                     reply.send(result, s);
                 }
                 Internal::Publish { id, snapshot } => {
@@ -1233,8 +1521,223 @@ impl<T: Complete> Reply<T> {
         }
     }
 }
-mod owned;
 pub use owned::OwnedPaperExecution;
+
+fn next_operation_id(s: &mut State) -> Result<u64, TradingVenueError> {
+    let id = s
+        .operation
+        .checked_add(1)
+        .ok_or(TradingVenueError::Paper(PaperExecutionError::InvalidClock))?;
+    s.operation = id;
+    Ok(id)
+}
+
+fn apply_entry_stall(
+    s: &State,
+    e: &PaperExecutionEngine,
+    entry_local: i64,
+) -> Result<(i64, bool), TradingVenueError> {
+    let exchange = e
+        .config
+        .time_model
+        .local_to_exchange_ms(entry_local)
+        .map_err(TradingVenueError::Paper)?;
+    let Some(window) = s.stall_window() else {
+        return Ok((entry_local, false));
+    };
+    let (adjusted_exchange, stalled) = apply_minute_stall(exchange, window, s.latency.seed);
+    if !stalled {
+        return Ok((entry_local, false));
+    }
+    let adjusted_local = e
+        .config
+        .time_model
+        .exchange_to_local_ms(adjusted_exchange)
+        .map_err(TradingVenueError::Paper)?;
+    Ok((adjusted_local, true))
+}
+
+fn update_pending_response(s: &mut State, op_id: u64, response_at: i64) {
+    match s.operations.get_mut(&op_id) {
+        Some(PendingOperation::Place { response, .. })
+        | Some(PendingOperation::Cancel { response, .. }) => {
+            *response = (*response).max(response_at);
+        }
+        _ => {}
+    }
+}
+
+fn update_pending_execution(
+    s: &mut State,
+    op_id: u64,
+    effective: i64,
+    exchange: Option<i64>,
+    response: i64,
+    stalled: bool,
+) {
+    match s.operations.get_mut(&op_id) {
+        Some(PendingOperation::Place {
+            effective: pending_effective,
+            exchange: pending_exchange,
+            response: pending_response,
+            stalled: pending_stalled,
+            ..
+        })
+        | Some(PendingOperation::Cancel {
+            effective: pending_effective,
+            exchange: pending_exchange,
+            response: pending_response,
+            stalled: pending_stalled,
+            ..
+        }) => {
+            *pending_effective = effective;
+            *pending_exchange = exchange;
+            *pending_response = response;
+            *pending_stalled = stalled;
+        }
+        _ => {}
+    }
+}
+
+fn worker_event_info(event: &Internal) -> Option<(u64, Option<usize>, Option<i64>)> {
+    match event {
+        Internal::Place {
+            id,
+            worker_slot,
+            worker_handover_ms,
+            ..
+        }
+        | Internal::Cancel {
+            id,
+            worker_slot,
+            worker_handover_ms,
+            ..
+        }
+        | Internal::CancelPrecheck {
+            id,
+            worker_slot,
+            worker_handover_ms,
+            ..
+        } => Some((*id, *worker_slot, *worker_handover_ms)),
+        _ => None,
+    }
+}
+
+fn extend_worker_completion(
+    s: &mut State,
+    e: &PaperExecutionEngine,
+    slot: usize,
+    root_op_id: u64,
+    new_response_at: i64,
+) -> Result<(), TradingVenueError> {
+    update_pending_response(s, root_op_id, new_response_at);
+    if let Some(pool) = &mut s.worker_pool {
+        pool.extend(slot, root_op_id, new_response_at);
+    }
+    let mut busy_floor = new_response_at;
+    let mut followers: Vec<(u64, (i64, u8, u64), Option<i64>)> = s
+        .events
+        .iter()
+        .filter_map(|(key, scheduled)| {
+            let (id, worker_slot, worker_handover_ms) = worker_event_info(&scheduled.event)?;
+            (worker_slot == Some(slot) && id > root_op_id).then_some((id, *key, worker_handover_ms))
+        })
+        .collect();
+    followers.sort_by_key(|(id, _, _)| *id);
+    for (follower_id, key, handover_ms) in followers {
+        let Some(handover_ms) = handover_ms else {
+            continue;
+        };
+        if let Some(earlier_max) = s
+            .worker_pool
+            .as_ref()
+            .and_then(|pool| pool.max_in_flight_before(slot, follower_id))
+        {
+            busy_floor = busy_floor.max(earlier_max);
+        }
+        let earliest = add(busy_floor, handover_ms)?;
+        let Some(scheduled) = s.events.remove(&key) else {
+            continue;
+        };
+        let ScheduledInternal { context, mut event } = scheduled;
+        let mut next_key = key;
+        match &mut event {
+            Internal::Place {
+                response_at,
+                response_delay,
+                stalled,
+                ..
+            }
+            | Internal::Cancel {
+                response_at,
+                response_delay,
+                stalled,
+                ..
+            } => {
+                if earliest > key.0 {
+                    let (new_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                    let new_response = (*response_at).max(add(new_entry, *response_delay)?);
+                    *response_at = new_response;
+                    *stalled = *stalled || new_stalled;
+                    let final_stalled = *stalled;
+                    update_pending_execution(
+                        s,
+                        follower_id,
+                        new_entry,
+                        e.config.time_model.local_to_exchange_ms(new_entry).ok(),
+                        new_response,
+                        final_stalled,
+                    );
+                    if let Some(pool) = &mut s.worker_pool {
+                        pool.extend(slot, follower_id, new_response);
+                    }
+                    busy_floor = busy_floor.max(new_response);
+                    next_key = (new_entry, key.1, key.2);
+                } else {
+                    busy_floor = busy_floor.max(*response_at);
+                }
+            }
+            Internal::CancelPrecheck {
+                full_entry,
+                full_response_at,
+                response_delay,
+                stalled,
+                ..
+            } => {
+                if earliest > *full_entry {
+                    let (new_full_entry, new_stalled) = apply_entry_stall(s, e, earliest)?;
+                    let new_full_response =
+                        (*full_response_at).max(add(new_full_entry, *response_delay)?);
+                    *full_entry = new_full_entry;
+                    *full_response_at = new_full_response;
+                    *stalled = *stalled || new_stalled;
+                    let final_stalled = *stalled;
+                    update_pending_execution(
+                        s,
+                        follower_id,
+                        new_full_entry,
+                        e.config
+                            .time_model
+                            .local_to_exchange_ms(new_full_entry)
+                            .ok(),
+                        new_full_response,
+                        final_stalled,
+                    );
+                    if let Some(pool) = &mut s.worker_pool {
+                        pool.extend(slot, follower_id, new_full_response);
+                    }
+                    busy_floor = busy_floor.max(new_full_response);
+                } else {
+                    busy_floor = busy_floor.max(*full_response_at);
+                }
+            }
+            _ => {}
+        }
+        s.events
+            .insert(next_key, ScheduledInternal { context, event });
+    }
+    Ok(())
+}
 
 fn enqueue_place(
     s: &mut State,
@@ -1242,12 +1745,31 @@ fn enqueue_place(
     order: DesiredLimitOrder,
     reply: Reply<PlacedOrder>,
 ) -> Result<(), TradingVenueError> {
-    let (now, entry, response) = request_times(e, s.latency.placement)?;
-    let id = s
-        .operation
-        .checked_add(1)
-        .ok_or(TradingVenueError::Paper(PaperExecutionError::InvalidClock))?;
-    s.operation = id;
+    let now = local_now(e)?;
+    let id = next_operation_id(s)?;
+    let seed = s.latency.seed;
+    let place_counter = next_counter(&mut s.place_seq)?;
+    let mut rng = DeterministicRng::for_stream(seed, PLACE_STREAM_TAG, place_counter);
+    let entry_delay = s.latency.placement.entry.sample(&mut rng);
+    let response_delay = s.latency.placement.response.sample(&mut rng);
+    let mut entry = add(now, entry_delay)?;
+    let mut worker_slot = None;
+    let mut worker_handover_ms = None;
+    let mut worker_collision = false;
+    if s.worker_pool.is_some() {
+        let worker_counter = next_counter(&mut s.worker_seq)?;
+        let mut worker_rng = DeterministicRng::for_stream(seed, WORKER_STREAM_TAG, worker_counter);
+        let pool = s.worker_pool.as_mut().expect("checked above");
+        let acquired = pool
+            .acquire(now, entry, &mut worker_rng)
+            .map_err(TradingVenueError::Paper)?;
+        worker_slot = Some(acquired.slot);
+        worker_handover_ms = acquired.handover_ms;
+        worker_collision = acquired.worker_collision;
+        entry = acquired.entry_ms;
+    }
+    let (entry, stalled) = apply_entry_stall(s, e, entry)?;
+    let response = add(entry, response_delay)?;
     let info = PendingOperation::Place {
         id,
         requested: now,
@@ -1256,10 +1778,14 @@ fn enqueue_place(
         response,
         order: order.clone(),
         accepted: None,
+        entry_delay_ms: entry_delay,
+        response_delay_ms: response_delay,
+        stalled,
+        worker_collision,
     };
     record(e, "paper_operation_requested", || info.json());
     s.operations.insert(id, info);
-    s.enqueue(
+    if let Err(error) = s.enqueue(
         entry,
         Internal::Place {
             id,
@@ -1267,9 +1793,21 @@ fn enqueue_place(
             // 復旧後に受付期限が来ても、板の無効中に出した注文は拒否する。
             requested_without_book: e.queue_model.invalid_book.is_some(),
             response_at: response,
+            response_delay,
+            entry_delay_ms: entry_delay,
+            stalled,
+            worker_collision,
+            worker_slot,
+            worker_handover_ms,
             reply,
         },
-    )?;
+    ) {
+        s.operations.remove(&id);
+        return Err(error);
+    }
+    if let (Some(pool), Some(slot)) = (s.worker_pool.as_mut(), worker_slot) {
+        pool.reserve(slot, id, response);
+    }
     Ok(())
 }
 fn enqueue_cancel(
@@ -1281,12 +1819,53 @@ fn enqueue_cancel(
 ) -> Result<(), TradingVenueError> {
     crate::bitbank_private::InvalidCancelOrderCount::validate(orders.len())
         .map_err(TradingVenueError::InvalidCancelOrderCount)?;
-    let (now, entry, response) = request_times(e, s.latency.cancellation)?;
-    let id = s
-        .operation
-        .checked_add(1)
-        .ok_or(TradingVenueError::Paper(PaperExecutionError::InvalidClock))?;
-    s.operation = id;
+    let now = local_now(e)?;
+    let id = next_operation_id(s)?;
+    let seed = s.latency.seed;
+    let cancel_counter = next_counter(&mut s.cancel_seq)?;
+    let mut rng = DeterministicRng::for_stream(seed, CANCEL_STREAM_TAG, cancel_counter);
+    let entry_delay = s.latency.cancellation.entry.sample(&mut rng);
+    let response_delay = s.latency.cancellation.response.sample(&mut rng);
+    let (fast_entry_delay, fast_response_delay) =
+        if let Some(fast_empty) = &s.latency.cancellation.fast_empty {
+            (
+                Some(fast_empty.entry.sample(&mut rng)),
+                Some(fast_empty.response.sample(&mut rng)),
+            )
+        } else {
+            (None, None)
+        };
+    let mut entry = add(now, entry_delay)?;
+    let mut worker_slot = None;
+    let mut worker_handover_ms = None;
+    let mut worker_collision = false;
+    if s.worker_pool.is_some() {
+        let worker_counter = next_counter(&mut s.worker_seq)?;
+        let mut worker_rng = DeterministicRng::for_stream(seed, WORKER_STREAM_TAG, worker_counter);
+        let pool = s.worker_pool.as_mut().expect("checked above");
+        let acquired = pool
+            .acquire(now, entry, &mut worker_rng)
+            .map_err(TradingVenueError::Paper)?;
+        worker_slot = Some(acquired.slot);
+        worker_handover_ms = acquired.handover_ms;
+        worker_collision = acquired.worker_collision;
+        entry = acquired.entry_ms;
+    }
+    let (entry, stalled) = apply_entry_stall(s, e, entry)?;
+    let response = add(entry, response_delay)?;
+    let fast_delays = match (fast_entry_delay, fast_response_delay) {
+        (Some(fast_entry_delay), Some(fast_response_delay)) => {
+            Some((fast_entry_delay, fast_response_delay))
+        }
+        _ => None,
+    };
+    let precheck_at = match fast_delays {
+        Some((fast_entry_delay, _)) => {
+            let at = add(now, fast_entry_delay)?;
+            (at < entry).then_some(at)
+        }
+        None => None,
+    };
     let info = PendingOperation::Cancel {
         id,
         requested: now,
@@ -1294,19 +1873,63 @@ fn enqueue_cancel(
         exchange: e.config.time_model.local_to_exchange_ms(entry).ok(),
         response,
         orders: orders.clone(),
+        entry_delay_ms: entry_delay,
+        response_delay_ms: response_delay,
+        stalled,
+        worker_collision,
+        fast_empty: false,
     };
     record(e, "paper_operation_requested", || info.json());
     s.operations.insert(id, info);
-    s.enqueue(
+    if let Some(precheck_at) = precheck_at {
+        let Some((fast_entry_delay, fast_response_delay)) = fast_delays else {
+            unreachable!("precheck requires fast_empty delays");
+        };
+        if let Err(error) = s.enqueue(
+            precheck_at,
+            Internal::CancelPrecheck {
+                id,
+                pair,
+                orders,
+                full_entry: entry,
+                full_response_at: response,
+                response_delay,
+                full_entry_delay_ms: entry_delay,
+                fast_entry_delay_ms: fast_entry_delay,
+                fast_response_delay,
+                worker_slot,
+                worker_handover_ms,
+                worker_collision,
+                stalled,
+                reply,
+            },
+        ) {
+            s.operations.remove(&id);
+            return Err(error);
+        }
+    } else if let Err(error) = s.enqueue(
         entry,
         Internal::Cancel {
             id,
             pair,
             orders,
             response_at: response,
+            response_delay,
+            fast_response_delay,
+            worker_slot,
+            worker_handover_ms,
+            entry_delay_ms: entry_delay,
+            stalled,
+            worker_collision,
             reply,
         },
-    )?;
+    ) {
+        s.operations.remove(&id);
+        return Err(error);
+    }
+    if let (Some(pool), Some(slot)) = (s.worker_pool.as_mut(), worker_slot) {
+        pool.reserve(slot, id, response);
+    }
     Ok(())
 }
 fn enqueue_query(
@@ -1316,16 +1939,32 @@ fn enqueue_query(
     endpoint: query::Endpoint,
     reply: impl FnOnce(u64) -> Reply<query::Part>,
 ) -> Result<u64, TradingVenueError> {
-    let latency = match endpoint {
-        Endpoint::Orders => s.latency.orders_query,
-        Endpoint::Balances => s.latency.balances_query,
+    let now = local_now(e)?;
+    let id = next_operation_id(s)?;
+    let seed = s.latency.seed;
+    let (counter, tag) = match endpoint {
+        Endpoint::Orders => (
+            next_counter(&mut s.orders_query_seq)?,
+            ORDERS_QUERY_STREAM_TAG,
+        ),
+        Endpoint::Balances => (
+            next_counter(&mut s.balances_query_seq)?,
+            BALANCES_QUERY_STREAM_TAG,
+        ),
     };
-    let (now, sample_at, response_at) = request_times(e, latency)?;
-    let id = s
-        .operation
-        .checked_add(1)
-        .ok_or(TradingVenueError::Paper(PaperExecutionError::InvalidClock))?;
-    s.operation = id;
+    let mut rng = DeterministicRng::for_stream(seed, tag, counter);
+    let latency = match endpoint {
+        Endpoint::Orders => &s.latency.orders_query,
+        Endpoint::Balances => &s.latency.balances_query,
+    };
+    let entry_delay = latency.entry.sample(&mut rng);
+    let response_delay = latency.response.sample(&mut rng);
+    let sample_at = add(now, entry_delay)?;
+    let response_at = add(sample_at, response_delay)?;
+    e.config
+        .time_model
+        .local_to_exchange_ms(sample_at)
+        .map_err(TradingVenueError::Paper)?;
     let info = PendingOperation::Query {
         id,
         kind: endpoint.name(),
@@ -1334,6 +1973,8 @@ fn enqueue_query(
         sample: sample_at,
         response: response_at,
         sampled: None,
+        entry_delay_ms: entry_delay,
+        response_delay_ms: response_delay,
     };
     record(e, "paper_query_requested", || info.json());
     s.operations.insert(id, info);
@@ -1344,7 +1985,7 @@ fn enqueue_query(
             pair: pair.map(str::to_owned),
             endpoint,
             requested: now,
-            response_delay: latency.response_ms,
+            response_delay,
             reply: reply(id),
         }),
     );
@@ -1353,18 +1994,4 @@ fn enqueue_query(
         return Err(error);
     }
     Ok(id)
-}
-
-fn request_times(
-    e: &PaperExecutionEngine,
-    latency: PaperOperationLatency,
-) -> Result<(i64, i64, i64), TradingVenueError> {
-    let now = local_now(e)?;
-    let entry = add(now, latency.entry_ms)?;
-    let response = add(entry, latency.response_ms)?;
-    e.config
-        .time_model
-        .local_to_exchange_ms(entry)
-        .map_err(TradingVenueError::Paper)?;
-    Ok((now, entry, response))
 }
