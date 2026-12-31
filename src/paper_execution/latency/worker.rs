@@ -1,6 +1,7 @@
 //! 発注・取消だけを共有するPOSTワーカーの衝突モデル。
 use super::model::{DeterministicRng, LatencyDistribution, WorkerPoolConfig};
 use crate::paper_execution::PaperExecutionError;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WorkerAcquire {
@@ -12,14 +13,12 @@ pub(crate) struct WorkerAcquire {
 }
 
 /// 固定数のワーカースロットを表す。
-/// 各スロットの最後の完了予定時刻と直近の操作IDだけを保持する。
+/// 各スロットで未完了の操作とその応答予定時刻を保持する。
 #[derive(Debug, Clone)]
 pub struct PostWorkerPool {
     worker_count: usize,
     handover: LatencyDistribution,
-    busy_until: Vec<i64>,
-    prev_busy_until: Vec<i64>,
-    last_op_id: Vec<u64>,
+    in_flight: Vec<BTreeMap<u64, i64>>,
 }
 
 impl PostWorkerPool {
@@ -28,9 +27,7 @@ impl PostWorkerPool {
         Self {
             worker_count,
             handover: config.handover.clone(),
-            busy_until: vec![i64::MIN; worker_count],
-            prev_busy_until: vec![i64::MIN; worker_count],
-            last_op_id: vec![0; worker_count],
+            in_flight: vec![BTreeMap::new(); worker_count],
         }
     }
 
@@ -38,7 +35,7 @@ impl PostWorkerPool {
         self.worker_count
     }
 
-    /// 乱数からスロットを選び、使用中なら引き継ぎ時間だけ到着を遅らせる。
+    /// 乱数からスロットを選び、未完了の操作があれば引き継ぎ時間だけ到着を遅らせる。
     pub(crate) fn acquire(
         &mut self,
         now_ms: i64,
@@ -46,17 +43,21 @@ impl PostWorkerPool {
         rng: &mut DeterministicRng,
     ) -> Result<WorkerAcquire, PaperExecutionError> {
         let slot = rng.next_usize(self.worker_count);
-        let busy_until = self.busy_until[slot];
-        if busy_until > now_ms {
+        let latest = self.in_flight[slot]
+            .iter()
+            .max_by_key(|(op_id, response_at)| (**response_at, **op_id))
+            .map(|(&op_id, &response_at)| (op_id, response_at));
+        if let Some((pred_id, busy_until)) = latest {
             let handover_ms = self.handover.sample(rng);
             let earliest = busy_until
+                .max(now_ms)
                 .checked_add(handover_ms)
                 .ok_or(PaperExecutionError::InvalidClock)?;
             Ok(WorkerAcquire {
                 slot,
                 worker_collision: true,
                 entry_ms: entry_ms.max(earliest),
-                predecessor_op_id: (self.last_op_id[slot] != 0).then_some(self.last_op_id[slot]),
+                predecessor_op_id: Some(pred_id),
                 handover_ms: Some(handover_ms),
             })
         } else {
@@ -70,41 +71,35 @@ impl PostWorkerPool {
         }
     }
 
-    /// 実際の応答完了時刻でワーカーの使用予定を更新する。
-    /// 完了時刻が後ろへ伸びる場合だけ予約を更新し、直前の予約を保持する。
+    /// 未完了操作として応答完了予定時刻を登録する。
     pub(crate) fn reserve(&mut self, slot: usize, op_id: u64, response_at_ms: i64) {
-        if slot >= self.busy_until.len() {
-            return;
-        }
-        let busy_until = self.busy_until[slot];
-        if response_at_ms >= busy_until {
-            self.prev_busy_until[slot] = busy_until;
-            self.busy_until[slot] = response_at_ms;
-            self.last_op_id[slot] = op_id;
+        if let Some(in_flight) = self.in_flight.get_mut(slot) {
+            in_flight.insert(op_id, response_at_ms);
         }
     }
 
-    /// 早期に完了した取消がスロットの直近予約なら、直前の予約を残して解放時刻を前倒しする。
+    /// 早期に完了した操作の応答完了予定時刻を前倒しする。
     pub(crate) fn shorten(&mut self, slot: usize, op_id: u64, response_at_ms: i64) {
-        if self.last_op_id.get(slot).copied() == Some(op_id) && slot < self.busy_until.len() {
-            let floor = self.prev_busy_until[slot].max(response_at_ms);
-            self.busy_until[slot] = self.busy_until[slot].min(floor);
+        if let Some(in_flight) = self.in_flight.get_mut(slot)
+            && let Some(expected) = in_flight.get_mut(&op_id)
+        {
+            *expected = (*expected).min(response_at_ms);
         }
     }
 
-    /// 遅延実行で実際の完了が後ろへ伸びたとき、既存の予約と後続の依存を保って更新する。
+    /// 遅延実行で実際の完了が後ろへ伸びたとき、応答完了予定時刻を延長する。
     pub(crate) fn extend(&mut self, slot: usize, op_id: u64, response_at_ms: i64) {
-        if slot >= self.busy_until.len() {
-            return;
+        if let Some(in_flight) = self.in_flight.get_mut(slot)
+            && let Some(expected) = in_flight.get_mut(&op_id)
+        {
+            *expected = (*expected).max(response_at_ms);
         }
-        if self.last_op_id[slot] == op_id {
-            self.busy_until[slot] = self.busy_until[slot].max(response_at_ms);
-        } else if response_at_ms > self.busy_until[slot] {
-            self.prev_busy_until[slot] = self.busy_until[slot];
-            self.busy_until[slot] = response_at_ms;
-            self.last_op_id[slot] = op_id;
-        } else {
-            self.prev_busy_until[slot] = self.prev_busy_until[slot].max(response_at_ms);
+    }
+
+    /// 応答が完了した操作をスロットの未完了一覧から取り除く。
+    pub(crate) fn complete(&mut self, slot: usize, op_id: u64) {
+        if let Some(in_flight) = self.in_flight.get_mut(slot) {
+            in_flight.remove(&op_id);
         }
     }
 }
@@ -114,50 +109,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collision_serializes_and_shorten_respects_latest_operation() {
-        let config = WorkerPoolConfig {
-            worker_count: 1,
-            handover: LatencyDistribution::fixed(5),
-        };
-        let mut pool = PostWorkerPool::new(&config);
-        let mut rng = DeterministicRng::new(1);
-        let first = pool.acquire(0, 10, &mut rng).unwrap();
-        assert!(!first.worker_collision);
-        assert_eq!(first.entry_ms, 10);
-        pool.reserve(first.slot, 1, 100);
-
-        let second = pool.acquire(0, 10, &mut rng).unwrap();
-        assert!(second.worker_collision);
-        assert_eq!(second.entry_ms, 105);
-        pool.reserve(second.slot, 2, 200);
-
-        // 直近の予約が別操作なら前倒ししない。
-        pool.shorten(second.slot, 1, 50);
-        let third = pool.acquire(0, 10, &mut rng).unwrap();
-        assert!(third.worker_collision);
-        assert_eq!(third.entry_ms, 205);
-
-        // 直近の予約なら直前の予約である100を残して前倒しする。
-        pool.shorten(second.slot, 2, 50);
-        let behind_predecessor = pool.acquire(50, 10, &mut rng).unwrap();
-        assert!(behind_predecessor.worker_collision);
-        assert_eq!(behind_predecessor.entry_ms, 105);
-        let after_predecessor = pool.acquire(100, 10, &mut rng).unwrap();
-        assert!(!after_predecessor.worker_collision);
-        assert_eq!(after_predecessor.entry_ms, 10);
-
-        // 先行予約が無い場合は自分の早期完了時刻まで前倒しできる。
-        let mut solo = PostWorkerPool::new(&config);
-        let cancel = solo.acquire(0, 100, &mut rng).unwrap();
-        solo.reserve(cancel.slot, 10, 500);
-        solo.shorten(cancel.slot, 10, 75);
-        let after_solo = solo.acquire(75, 100, &mut rng).unwrap();
-        assert!(!after_solo.worker_collision);
-        assert_eq!(after_solo.entry_ms, 100);
-    }
-
-    #[test]
-    fn acquire_reports_predecessor_and_handover_and_extend_tracks_dependencies() {
+    fn collision_serializes_uses_latest_operation_and_tracks_completion() {
         let config = WorkerPoolConfig {
             worker_count: 1,
             handover: LatencyDistribution::fixed(5),
@@ -172,27 +124,79 @@ mod tests {
         let second = pool.acquire(0, 10, &mut rng).unwrap();
         assert_eq!(second.predecessor_op_id, Some(1));
         assert_eq!(second.handover_ms, Some(5));
+        assert_eq!(second.entry_ms, 105);
         pool.reserve(second.slot, 2, 200);
-        assert_eq!(pool.prev_busy_until[0], 100);
-        assert_eq!(pool.busy_until[0], 200);
 
-        // 直近の予約が別操作で、完了が既存予約以下なら前倒し短縮の下限だけを延ばす。
-        pool.extend(0, 1, 130);
-        assert_eq!(pool.last_op_id[0], 2);
-        assert_eq!(pool.busy_until[0], 200);
-        assert_eq!(pool.prev_busy_until[0], 130);
-        pool.shorten(0, 2, 50);
-        assert_eq!(pool.busy_until[0], 130);
+        let third = pool.acquire(0, 10, &mut rng).unwrap();
+        assert_eq!(third.predecessor_op_id, Some(2));
+        assert_eq!(third.entry_ms, 205);
 
-        // 直近の予約自身の延長は上限を広げる。
-        pool.extend(0, 2, 300);
-        assert_eq!(pool.last_op_id[0], 2);
-        assert_eq!(pool.busy_until[0], 300);
+        // 直近の操作を前倒ししても、他の未完了操作は予約として残る。
+        pool.shorten(second.slot, 2, 50);
+        let behind_first = pool.acquire(0, 10, &mut rng).unwrap();
+        assert_eq!(behind_first.predecessor_op_id, Some(1));
+        assert_eq!(behind_first.entry_ms, 105);
 
-        // 別操作の延長が現在の予約を追い越す場合は直前予約を保存して入れ替える。
-        pool.extend(0, 1, 400);
-        assert_eq!(pool.last_op_id[0], 1);
-        assert_eq!(pool.busy_until[0], 400);
-        assert_eq!(pool.prev_busy_until[0], 300);
+        // 完了した操作だけを未完了一覧から外す。
+        pool.complete(second.slot, 1);
+        let behind_second = pool.acquire(0, 10, &mut rng).unwrap();
+        assert_eq!(behind_second.predecessor_op_id, Some(2));
+        assert_eq!(behind_second.entry_ms, 55);
+        pool.complete(second.slot, 2);
+        let free = pool.acquire(100, 10, &mut rng).unwrap();
+        assert!(!free.worker_collision);
+        assert_eq!(free.entry_ms, 10);
+    }
+
+    #[test]
+    fn overdue_in_flight_operation_still_collides_with_now_floor() {
+        let config = WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(5),
+        };
+        let mut pool = PostWorkerPool::new(&config);
+        let mut rng = DeterministicRng::new(1);
+        let first = pool.acquire(0, 10, &mut rng).unwrap();
+        pool.reserve(first.slot, 10, 100);
+        let overdue = pool.acquire(120, 10, &mut rng).unwrap();
+        assert!(overdue.worker_collision);
+        assert_eq!(overdue.predecessor_op_id, Some(10));
+        assert_eq!(overdue.handover_ms, Some(5));
+        assert_eq!(overdue.entry_ms, 125);
+    }
+
+    #[test]
+    fn extend_and_shorten_update_only_the_target_operation() {
+        let config = WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(5),
+        };
+        let mut pool = PostWorkerPool::new(&config);
+        let mut rng = DeterministicRng::new(1);
+        let first = pool.acquire(0, 10, &mut rng).unwrap();
+        pool.reserve(first.slot, 1, 100);
+        let second = pool.acquire(0, 10, &mut rng).unwrap();
+        pool.reserve(second.slot, 2, 200);
+
+        pool.extend(second.slot, 1, 400);
+        assert_eq!(pool.in_flight[0][&1], 400);
+        assert_eq!(pool.in_flight[0][&2], 200);
+        let behind_extended = pool.acquire(0, 10, &mut rng).unwrap();
+        assert_eq!(behind_extended.predecessor_op_id, Some(1));
+        assert_eq!(behind_extended.entry_ms, 405);
+
+        pool.extend(second.slot, 2, 500);
+        assert_eq!(pool.in_flight[0][&2], 500);
+        let behind_latest = pool.acquire(0, 10, &mut rng).unwrap();
+        assert_eq!(behind_latest.predecessor_op_id, Some(2));
+        assert_eq!(behind_latest.entry_ms, 505);
+
+        pool.shorten(second.slot, 2, 100);
+        assert_eq!(pool.in_flight[0][&2], 100);
+        assert_eq!(pool.in_flight[0][&1], 400);
+        pool.complete(second.slot, 1);
+        let after_complete = pool.acquire(50, 10, &mut rng).unwrap();
+        assert_eq!(after_complete.predecessor_op_id, Some(2));
+        assert_eq!(after_complete.entry_ms, 105);
     }
 }

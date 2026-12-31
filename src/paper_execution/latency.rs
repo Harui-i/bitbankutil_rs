@@ -766,10 +766,14 @@ impl PaperTradingVenue {
                 .state
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
-            let engine = self
+            let mut engine = self
                 .engine
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
+            if !state.managed_replay {
+                let now = local_now(&engine)?;
+                process_events(&mut state, &mut engine, now)?;
+            }
             enqueue_place(&mut state, &engine, order, Reply::Async(tx))?;
         }
         self.drive_now()?;
@@ -788,10 +792,14 @@ impl PaperTradingVenue {
                 .state
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
-            let engine = self
+            let mut engine = self
                 .engine
                 .lock()
                 .map_err(|_| TradingVenueError::StatePoisoned)?;
+            if !state.managed_replay {
+                let now = local_now(&engine)?;
+                process_events(&mut state, &mut engine, now)?;
+            }
             enqueue_cancel(&mut state, &engine, pair, orders, Reply::Async(tx))?;
         }
         self.drive_now()?;
@@ -1424,6 +1432,11 @@ fn process_events(
                         || serde_json::json!({"id":id,"local_ms":executed,"scheduled_local_ms":at,"success":result.is_ok()}),
                     );
                     s.operations.remove(&id);
+                    if let Some(slot) = worker_slot
+                        && let Some(pool) = &mut s.worker_pool
+                    {
+                        pool.complete(slot, id);
+                    }
                     reply.send(result, s);
                 }
                 Internal::CancelResponse {
@@ -1442,6 +1455,11 @@ fn process_events(
                         "success":result.is_ok(),"meaning":"acceptance_ack","settlement_pending":!e.cancel_at.is_empty()})
                     });
                     s.operations.remove(&id);
+                    if let Some(slot) = worker_slot
+                        && let Some(pool) = &mut s.worker_pool
+                    {
+                        pool.complete(slot, id);
+                    }
                     reply.send(result, s);
                 }
                 Internal::Publish { id, snapshot } => {

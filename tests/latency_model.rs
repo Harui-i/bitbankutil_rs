@@ -421,14 +421,17 @@ async fn eighteen_workers_have_low_collision_rate_and_get_queries_do_not_contend
     };
     let venue = PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), config).unwrap();
     for batch in 0..800 {
+        let batch_at = 1000 + batch * 500;
         if batch > 0 {
-            venue.advance_replay_time(1000 + batch * 500).unwrap();
+            venue.advance_replay_time(batch_at).unwrap();
         }
         for _ in 0..2 {
             let v = venue.clone();
             let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(1)]));
             poll_once(&mut cancel).await;
         }
+        venue.process_internal_events(batch_at + 10).unwrap();
+        venue.process_internal_events(batch_at + 110).unwrap();
     }
     let requested: Vec<ExecutionRecord> = records
         .records()
@@ -918,4 +921,53 @@ async fn fast_empty_full_cancel_finishing_later_shifts_queued_followers() {
     assert_eq!(pending[2]["effective_local_ms"], 440);
     assert_eq!(pending[2]["response_at_ms"], 540);
     let _ = (cancel, follower, next);
+}
+
+#[tokio::test]
+async fn submit_reconciles_overdue_post_before_worker_acquire_for_place_and_cancel() {
+    let config = PaperLatencyConfig {
+        seed: 18,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(20),
+        }),
+        ..Default::default()
+    };
+
+    // place_order
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, None), config.clone()).unwrap();
+    let v1 = venue.clone();
+    let mut first = Box::pin(v1.place_order(sell(100).into()));
+    assert_pending(&mut first).await;
+    venue.advance_replay_time(120).unwrap();
+    let v2 = venue.clone();
+    let mut second = Box::pin(v2.place_order(sell(101).into()));
+    assert_pending(&mut second).await;
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["response_at_ms"], 220);
+    assert_eq!(pending[1]["worker_collision"], true);
+    assert_eq!(pending[1]["effective_local_ms"], 240);
+    assert_eq!(pending[1]["response_at_ms"], 340);
+    let _ = (first, second);
+
+    // cancel_orders
+    let venue = PaperTradingVenue::with_latency(engine(0, 0, None), config).unwrap();
+    let v1 = venue.clone();
+    let mut first = Box::pin(v1.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut first).await;
+    venue.advance_replay_time(120).unwrap();
+    let v2 = venue.clone();
+    let mut second = Box::pin(v2.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut second).await;
+    let pending = venue.pending_operations();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["response_at_ms"], 220);
+    assert_eq!(pending[1]["worker_collision"], true);
+    assert_eq!(pending[1]["effective_local_ms"], 240);
+    assert_eq!(pending[1]["response_at_ms"], 340);
+    let _ = (first, second);
 }
