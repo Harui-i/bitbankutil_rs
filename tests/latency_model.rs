@@ -1,0 +1,565 @@
+use bitbankutil_rs::book_units::literal;
+use bitbankutil_rs::{
+    execution_recording::*,
+    market_event::{MarketDepthSnapshot, MarketEvent, MarketTrade},
+    order_domain::*,
+    paper_execution::*,
+    trading_venue::TradingVenue,
+};
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+struct Records(Arc<Mutex<Vec<ExecutionRecord>>>);
+impl EventSink for Records {
+    fn append(&mut self, record: &ExecutionRecord) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Records {
+    fn records(&self) -> Vec<ExecutionRecord> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+fn engine(now_ms: i64, delta: i64, recorder: Option<ExecutionRecorder>) -> PaperExecutionEngine {
+    let mut config = PaperExecutionConfig::bitbank_spot_default("btc_jpy").unwrap();
+    config.time_model = PaperTimeModel::FixedOffset {
+        exchange_minus_local_ms: delta,
+    };
+    config.fee_schedule = PaperFeeSchedule::new(literal("0"), literal("0"));
+    let mut engine = PaperExecutionEngine::new(
+        config,
+        PaperClock::Replay { now_ms },
+        [("btc", 10), ("jpy", 1_000_000)]
+            .into_iter()
+            .map(|(asset, n)| BalanceSnapshot {
+                asset: asset.into(),
+                free_amount: n.into(),
+                locked_amount: 0.into(),
+                onhand_amount: n.into(),
+            })
+            .collect(),
+        recorder,
+    )
+    .unwrap();
+    let exchange_ms = now_ms.checked_add(delta).unwrap();
+    engine.apply_market_event(&MarketEvent::DepthUpdated {
+        pair: "btc_jpy".into(),
+        depth: MarketDepthSnapshot::new(
+            std::collections::BTreeMap::from([(1_000_000.into(), literal("1.0"))]),
+            std::collections::BTreeMap::from([(1.into(), literal("1.0"))]),
+            exchange_ms,
+        ),
+    });
+    engine
+}
+
+fn sell(price: i32) -> DesiredLimitOrder {
+    DesiredLimitOrder::limit("btc_jpy".into(), OrderSide::Sell, 1.into(), price.into())
+}
+
+async fn assert_pending<F: Future>(future: &mut Pin<Box<F>>) {
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+async fn poll_once<F: Future>(future: &mut Pin<Box<F>>) {
+    std::future::poll_fn(|cx| {
+        let _ = future.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+fn fast_empty_config() -> PaperLatencyConfig {
+    PaperLatencyConfig {
+        placement: PaperOperationLatency::fixed(0, 0),
+        cancellation: PaperCancellationLatency {
+            entry: LatencyDistribution::fixed(100),
+            response: LatencyDistribution::fixed(500),
+            fast_empty: Some(PaperOperationLatency::fixed(10, 20)),
+        },
+        notification: LatencyDistribution::fixed(0),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn query_streams_do_not_shift_placement_or_cancellation_delays() {
+    async fn run(with_queries: bool) -> (serde_json::Value, serde_json::Value) {
+        let records = Records::default();
+        let recorder = ExecutionRecorder::new("crn", serde_json::json!({}), records.clone());
+        let config = PaperLatencyConfig::bitbank_spot_realistic(777);
+        let venue =
+            PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), config).unwrap();
+        if with_queries {
+            let v = venue.clone();
+            let mut orders = Box::pin(v.open_orders("btc_jpy"));
+            assert_pending(&mut orders).await;
+            let v = venue.clone();
+            let mut balances = Box::pin(v.balances());
+            assert_pending(&mut balances).await;
+        }
+        let v = venue.clone();
+        let mut place = Box::pin(v.place_order(sell(100).into()));
+        assert_pending(&mut place).await;
+        let v = venue.clone();
+        let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(77)]));
+        assert_pending(&mut cancel).await;
+        let records = records.records();
+        let pick = |kind: &str| {
+            let record = records
+                .iter()
+                .find(|r| r.kind == "paper_operation_requested" && r.data["kind"] == kind)
+                .unwrap();
+            serde_json::json!({
+                "entry_delay_ms": record.data["entry_delay_ms"],
+                "response_delay_ms": record.data["response_delay_ms"],
+                "effective_local_ms": record.data["effective_local_ms"],
+                "response_at_ms": record.data["response_at_ms"],
+                "worker_collision": record.data["worker_collision"],
+            })
+        };
+        (pick("place"), pick("cancel"))
+    }
+    let baseline = run(false).await;
+    let with_queries = run(true).await;
+    assert_eq!(baseline, with_queries);
+}
+
+#[tokio::test]
+async fn fast_empty_cancel_returns_early_without_account_publication() {
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("fast-empty", serde_json::json!({}), records.clone());
+    let venue =
+        PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), fast_empty_config())
+            .unwrap();
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(1)]));
+    assert_pending(&mut cancel).await;
+    venue.process_internal_events(1010).unwrap();
+    venue.process_internal_events(1029).unwrap();
+    std::future::poll_fn(|cx| {
+        assert!(cancel.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    venue.process_internal_events(1030).unwrap();
+    let result = cancel.await.unwrap();
+    assert!(result.orders.is_empty());
+    assert_eq!(venue.pending_operations().len(), 0);
+    let records = records.records();
+    let effective = records
+        .iter()
+        .find(|r| r.kind == "paper_operation_effective")
+        .unwrap();
+    assert_eq!(effective.data["local_ms"], 1010);
+    assert_eq!(effective.data["fast_empty"], true);
+    assert_eq!(effective.data["stalled"], false);
+    assert_eq!(effective.data["worker_collision"], false);
+    assert!(!records.iter().any(|r| r.kind == "paper_local_state"));
+}
+
+#[tokio::test]
+async fn fast_empty_cancel_falls_back_for_live_order_and_uses_fast_response_when_it_fills() {
+    // 対象注文が生存している場合は本来の到着時刻まで待つ。
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("live", serde_json::json!({}), records.clone());
+    let venue =
+        PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), fast_empty_config())
+            .unwrap();
+    let id = venue
+        .place_order(sell(100).into())
+        .await
+        .unwrap()
+        .order_id
+        .unwrap();
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![id]));
+    assert_pending(&mut cancel).await;
+    venue.process_internal_events(1010).unwrap();
+    venue.process_internal_events(1099).unwrap();
+    std::future::poll_fn(|cx| {
+        assert!(cancel.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    venue.process_internal_events(1100).unwrap();
+    venue.process_internal_events(1599).unwrap();
+    std::future::poll_fn(|cx| {
+        assert!(cancel.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    venue.process_internal_events(1600).unwrap();
+    let result = cancel.await.unwrap();
+    assert_eq!(result.orders.len(), 1);
+    let effective = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_effective")
+        .last()
+        .unwrap();
+    assert_eq!(effective.data["local_ms"], 1100);
+    assert_eq!(effective.data["fast_empty"], false);
+
+    // 先のチェック後、本来の到着までに対象が約定した場合は短い応答遅延を使う。
+    let second_records = Records::default();
+    let second_recorder =
+        ExecutionRecorder::new("filled", serde_json::json!({}), second_records.clone());
+    let venue = PaperTradingVenue::with_latency(
+        engine(1000, 0, Some(second_recorder)),
+        fast_empty_config(),
+    )
+    .unwrap();
+    let id = venue
+        .place_order(sell(100).into())
+        .await
+        .unwrap()
+        .order_id
+        .unwrap();
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![id]));
+    assert_pending(&mut cancel).await;
+    venue.process_internal_events(1010).unwrap();
+    venue.advance_replay_time(1050).unwrap();
+    venue
+        .on_market_event(&MarketEvent::Transactions {
+            pair: "btc_jpy".into(),
+            transactions: vec![MarketTrade {
+                transaction_id: 1,
+                executed_at: 1040,
+                side: OrderSide::Buy,
+                price: 101.into(),
+                amount: literal("1"),
+            }],
+        })
+        .unwrap();
+    venue.advance_trade_watermark(1050).unwrap();
+    venue.process_internal_events(1100).unwrap();
+    venue.process_internal_events(1119).unwrap();
+    std::future::poll_fn(|cx| {
+        assert!(cancel.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    venue.process_internal_events(1120).unwrap();
+    let result = cancel.await.unwrap();
+    assert!(result.orders.is_empty());
+    let effective = second_records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_effective")
+        .last()
+        .unwrap();
+    assert_eq!(effective.data["local_ms"], 1100);
+    assert_eq!(effective.data["fast_empty"], true);
+    assert_eq!(effective.data["response_delay_ms"], 20);
+}
+
+#[tokio::test]
+async fn minute_stall_uses_exchange_clock_and_shares_release_within_minute() {
+    let window = MinuteStallWindow {
+        start_ms_of_min: 42_450,
+        end_ms_of_min: 43_236,
+        probability: 1.0,
+        release_jitter_std_ms: 0.0,
+        max_jitter_ms: 0,
+    };
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("offset-stall", serde_json::json!({}), records.clone());
+    let config = PaperLatencyConfig {
+        placement: PaperOperationLatency::fixed(500, 100),
+        notification: LatencyDistribution::fixed(0),
+        minute_stall: MinuteStallModel::Fixed(window),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(0, 42_000, Some(recorder)), config).unwrap();
+    let v = venue.clone();
+    let mut place = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut place).await;
+    let pending = v.pending_operations();
+    assert_eq!(pending[0]["effective_local_ms"], 1_236);
+    assert_eq!(pending[0]["effective_exchange_ms"], 43_236);
+    assert_eq!(pending[0]["stalled"], true);
+    venue.process_internal_events(1_235).unwrap();
+    std::future::poll_fn(|cx| {
+        assert!(place.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    venue.process_internal_events(1_236).unwrap();
+    venue.process_internal_events(1_336).unwrap();
+    place.await.unwrap();
+    let effective = records
+        .records()
+        .into_iter()
+        .find(|r| r.kind == "paper_operation_effective")
+        .unwrap();
+    assert_eq!(effective.data["local_ms"], 1_236);
+    assert_eq!(effective.data["stalled"], true);
+
+    // 同じ分の異なる要求は同じ解除時刻を共有する。
+    let shared_window = MinuteStallWindow {
+        probability: 1.0,
+        release_jitter_std_ms: 70.0,
+        max_jitter_ms: 250,
+        ..window
+    };
+    let shared_records = Records::default();
+    let recorder = ExecutionRecorder::new(
+        "shared-stall",
+        serde_json::json!({}),
+        shared_records.clone(),
+    );
+    let config = PaperLatencyConfig {
+        placement: PaperOperationLatency::fixed(0, 0),
+        notification: LatencyDistribution::fixed(0),
+        minute_stall: MinuteStallModel::Fixed(shared_window),
+        ..Default::default()
+    };
+    let venue =
+        PaperTradingVenue::with_latency(engine(2_450, 40_000, Some(recorder)), config).unwrap();
+    let v = venue.clone();
+    let mut first = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut first).await;
+    venue.advance_replay_time(2_500).unwrap();
+    let v = venue.clone();
+    let mut second = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut second).await;
+    let pending = v.pending_operations();
+    assert_eq!(pending.len(), 2);
+    let release = pending[0]["effective_local_ms"].as_i64().unwrap();
+    assert_eq!(pending[1]["effective_local_ms"], release);
+    assert!(release >= 2_986);
+    venue.process_internal_events(release).unwrap();
+    let effective: Vec<ExecutionRecord> = shared_records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_effective")
+        .collect();
+    assert_eq!(effective.len(), 2);
+    assert!(effective.iter().all(|r| r.data["local_ms"] == release));
+    assert!(effective.iter().all(|r| r.data["stalled"] == true));
+    let _ = (first, second);
+}
+
+#[tokio::test]
+async fn single_worker_serializes_post_operations_with_handover() {
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("workers", serde_json::json!({}), records.clone());
+    let config = PaperLatencyConfig {
+        seed: 123,
+        placement: PaperOperationLatency::fixed(10, 100),
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(30),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), config).unwrap();
+    let v = venue.clone();
+    let mut futures = Vec::new();
+    for price in 100..105 {
+        let mut future = Box::pin(v.place_order(sell(price).into()));
+        assert_pending(&mut future).await;
+        futures.push(future);
+    }
+    let requested: Vec<ExecutionRecord> = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_requested" && r.data["kind"] == "place")
+        .collect();
+    assert_eq!(requested.len(), 5);
+    let mut previous_response = None;
+    for (index, record) in requested.iter().enumerate() {
+        let entry = record.data["effective_local_ms"].as_i64().unwrap();
+        let response = record.data["response_at_ms"].as_i64().unwrap();
+        if let Some(previous) = previous_response {
+            assert_eq!(entry, previous + 30);
+        } else {
+            assert_eq!(entry, 1010);
+            assert_eq!(record.data["worker_collision"], false);
+        }
+        if index > 0 {
+            assert_eq!(record.data["worker_collision"], true);
+        }
+        assert_eq!(response, entry + 100);
+        previous_response = Some(response);
+    }
+    venue.process_internal_events(2000).unwrap();
+    for future in futures {
+        future.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn eighteen_workers_have_low_collision_rate_and_get_queries_do_not_contend() {
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("pool18", serde_json::json!({}), records.clone());
+    let config = PaperLatencyConfig {
+        seed: 456,
+        cancellation: PaperCancellationLatency::fixed(10, 100),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 18,
+            handover: LatencyDistribution::fixed(0),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), config).unwrap();
+    for batch in 0..800 {
+        if batch > 0 {
+            venue.advance_replay_time(1000 + batch * 500).unwrap();
+        }
+        for _ in 0..2 {
+            let v = venue.clone();
+            let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(1)]));
+            poll_once(&mut cancel).await;
+        }
+    }
+    let requested: Vec<ExecutionRecord> = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_requested" && r.data["kind"] == "cancel")
+        .collect();
+    assert_eq!(requested.len(), 1600);
+    let collisions = requested
+        .iter()
+        .filter(|r| r.data["worker_collision"] == true)
+        .count();
+    let fraction = collisions as f64 / requested.len() as f64;
+    assert!(
+        (0.02..0.10).contains(&fraction),
+        "collision fraction {fraction}"
+    );
+
+    // GET照会はPOSTワーカーを共有しない。
+    let query_records = Records::default();
+    let recorder = ExecutionRecorder::new("get", serde_json::json!({}), query_records.clone());
+    let config = PaperLatencyConfig {
+        placement: PaperOperationLatency::fixed(0, 1000),
+        orders_query: PaperOperationLatency::fixed(10, 10),
+        balances_query: PaperOperationLatency::fixed(10, 10),
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(0),
+        }),
+        ..Default::default()
+    };
+    let venue = PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), config).unwrap();
+    let v = venue.clone();
+    let mut place = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut place).await;
+    let v = venue.clone();
+    let mut orders = Box::pin(v.open_orders("btc_jpy"));
+    assert_pending(&mut orders).await;
+    venue.process_internal_events(1020).unwrap();
+    assert_eq!(orders.await.unwrap().len(), 1);
+    std::future::poll_fn(|cx| {
+        assert!(place.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let query_requests: Vec<ExecutionRecord> = query_records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_query_requested")
+        .collect();
+    assert!(
+        query_requests
+            .iter()
+            .all(|r| r.data["worker_collision"] == false)
+    );
+    venue.process_internal_events(2000).unwrap();
+    place.await.unwrap();
+}
+
+#[tokio::test]
+async fn fast_empty_cancel_shortens_worker_reservation_only_for_latest_operation() {
+    let config = PaperLatencyConfig {
+        seed: 789,
+        placement: PaperOperationLatency::fixed(0, 100),
+        cancellation: PaperCancellationLatency {
+            entry: LatencyDistribution::fixed(100),
+            response: LatencyDistribution::fixed(500),
+            fast_empty: Some(PaperOperationLatency::fixed(10, 20)),
+        },
+        notification: LatencyDistribution::fixed(0),
+        post_worker_pool: Some(WorkerPoolConfig {
+            worker_count: 1,
+            handover: LatencyDistribution::fixed(30),
+        }),
+        ..Default::default()
+    };
+
+    // 先行予約が無い場合は、空取消が自分の予約を1030へ前倒しする。
+    let solo_records = Records::default();
+    let solo_recorder =
+        ExecutionRecorder::new("shorten-solo", serde_json::json!({}), solo_records.clone());
+    let venue =
+        PaperTradingVenue::with_latency(engine(1000, 0, Some(solo_recorder)), config.clone())
+            .unwrap();
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(999)]));
+    assert_pending(&mut cancel).await;
+    venue.process_internal_events(1010).unwrap();
+    venue.advance_replay_time(1030).unwrap();
+    let v = venue.clone();
+    let mut solo_place = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut solo_place).await;
+    let requested: Vec<ExecutionRecord> = solo_records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_requested" && r.data["kind"] == "place")
+        .collect();
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].data["worker_collision"], false);
+    assert_eq!(requested[0].data["effective_local_ms"], 1030);
+    let _ = (cancel, solo_place);
+
+    // 先行予約が1100まで残る場合は、1030への前倒しで1100を消さない。
+    let records = Records::default();
+    let recorder = ExecutionRecorder::new("shorten", serde_json::json!({}), records.clone());
+    let venue = PaperTradingVenue::with_latency(engine(1000, 0, Some(recorder)), config).unwrap();
+    let v = venue.clone();
+    let mut first_place = Box::pin(v.place_order(sell(100).into()));
+    assert_pending(&mut first_place).await;
+    let v = venue.clone();
+    let mut cancel = Box::pin(v.cancel_orders("btc_jpy", vec![OrderId(999)]));
+    assert_pending(&mut cancel).await;
+    venue.process_internal_events(1010).unwrap();
+    let pending = venue.pending_operations();
+    let cancel_pending = pending
+        .iter()
+        .find(|operation| operation["kind"] == "cancel")
+        .unwrap();
+    assert_eq!(cancel_pending["worker_collision"], false);
+    assert_eq!(cancel_pending["fast_empty"], true);
+    venue.advance_replay_time(1030).unwrap();
+    let v = venue.clone();
+    let mut second_place = Box::pin(v.place_order(sell(101).into()));
+    assert_pending(&mut second_place).await;
+    let requested: Vec<ExecutionRecord> = records
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == "paper_operation_requested" && r.data["kind"] == "place")
+        .collect();
+    assert_eq!(requested.len(), 2);
+    assert_eq!(requested[1].data["worker_collision"], true);
+    assert_eq!(requested[1].data["effective_local_ms"], 1130);
+    let _ = (first_place, cancel, second_place);
+}

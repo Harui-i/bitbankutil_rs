@@ -53,7 +53,7 @@ impl OwnedPaperExecution {
     }
     /// Private Stream 相当の模擬ユーザーイベント（`BotEvent::User`）の push 配信を有効にする。
     ///
-    /// 有効化すると、注文受付・約定・取消・残高変化が `PaperLatencyConfig::notification_ms` に従って
+    /// 有効化すると、注文受付・約定・取消・残高変化が `PaperLatencyConfig::notification` に従って
     /// `EventRunner` 経由で `StrategyEvent::Input(BotEvent::User(..))` として配送される。
     pub fn with_user_events(mut self) -> Self {
         self.state.user_events_enabled = true;
@@ -98,6 +98,13 @@ impl OwnedPaperExecution {
         process_events(&mut self.state, &mut self.engine, time)
     }
     pub(crate) fn market(&mut self, event: &MarketEvent, received: i64) {
+        if let MarketEvent::DepthUpdated { pair, depth } = event
+            && pair == &self.engine.config.pair
+            && depth.is_complete()
+        {
+            self.state
+                .observe_depth(depth.last_timestamp(), depth.is_diff());
+        }
         self.engine.apply_timed_market_event(event, Some(received));
     }
     pub(crate) fn incomplete(&mut self, reason: &str) {

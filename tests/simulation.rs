@@ -118,7 +118,7 @@ async fn prepared_and_compiled_replay_preserve_reports_accounts_delivery_and_fai
                     venue(
                         0,
                         PaperLatencyConfig {
-                            notification_ms: 5,
+                            notification: LatencyDistribution::fixed(5),
                             ..Default::default()
                         },
                     )
@@ -315,10 +315,7 @@ async fn strategy_sees_old_book_but_post_only_uses_arrival_book() {
     let v = venue(
         0,
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 30,
-                response_ms: 10,
-            },
+            placement: PaperOperationLatency::fixed(30, 10),
             ..Default::default()
         },
     );
@@ -418,7 +415,7 @@ async fn fills_happen_at_occurrence_and_notification_precedes_public_receipt() {
         let v = venue(
             delta,
             PaperLatencyConfig {
-                notification_ms: 5,
+                notification: LatencyDistribution::fixed(5),
                 ..Default::default()
             },
         );
@@ -672,10 +669,7 @@ async fn cancellation_arriving_with_trade_excludes_that_millisecond_and_releases
         let v = venue(
             0,
             PaperLatencyConfig {
-                cancellation: PaperOperationLatency {
-                    entry_ms,
-                    response_ms: 10,
-                },
+                cancellation: PaperCancellationLatency::fixed(entry_ms, 10),
                 ..Default::default()
             },
         );
@@ -781,10 +775,7 @@ async fn delayed_placement_respects_book_invalidation_at_request() {
     let v = venue(
         0,
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 10,
-                response_ms: 0,
-            },
+            placement: PaperOperationLatency::fixed(10, 0),
             ..Default::default()
         },
     );
@@ -876,7 +867,7 @@ async fn fake_realtime_paper_and_offline_replay_have_identical_observations_and_
     let v = venue(
         0,
         PaperLatencyConfig {
-            notification_ms: 5,
+            notification: LatencyDistribution::fixed(5),
             ..Default::default()
         },
     );
@@ -899,7 +890,7 @@ async fn fake_realtime_paper_and_offline_replay_have_identical_observations_and_
     let v = venue(
         0,
         PaperLatencyConfig {
-            notification_ms: 5,
+            notification: LatencyDistribution::fixed(5),
             ..Default::default()
         },
     );

@@ -564,9 +564,11 @@ impl BitbankMarketEventConverter {
                     .insert_diff(depth_diff)
                     .map_err(MarketEventConversionError::InvalidDepth)?;
                 if self.depth.is_complete() {
+                    let mut depth = MarketDepthSnapshot::from(&self.depth);
+                    depth.set_is_diff(true);
                     Some(MarketEvent::DepthUpdated {
                         pair: self.pair.clone(),
-                        depth: MarketDepthSnapshot::from(&self.depth),
+                        depth,
                     })
                 } else {
                     None
@@ -577,9 +579,11 @@ impl BitbankMarketEventConverter {
                     .update_whole(depth_whole)
                     .map_err(MarketEventConversionError::InvalidDepth)?;
                 if self.depth.is_complete() {
+                    let mut depth = MarketDepthSnapshot::from(&self.depth);
+                    depth.set_is_diff(false);
                     Some(MarketEvent::DepthUpdated {
                         pair: self.pair.clone(),
-                        depth: MarketDepthSnapshot::from(&self.depth),
+                        depth,
                     })
                 } else {
                     None
@@ -1058,7 +1062,7 @@ where
     ///
     /// live trading（[`crate::trading_venue::BitbankTradingVenue`]）では
     /// `BitbankPrivateStream` を購読して配送し、paper trading（[`crate::paper_execution::PaperTradingVenue`]）では
-    /// 注文受付・約定・取消・残高変化を `PaperLatencyConfig::notification_ms` に従って模擬配信する。
+    /// 注文受付・約定・取消・残高変化を `PaperLatencyConfig::notification` に従って模擬配信する。
     pub fn with_user_events(mut self) -> Self {
         self.user_events = true;
         self

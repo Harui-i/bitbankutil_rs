@@ -32,14 +32,8 @@ fn venue(clock: PaperClock, delta: i64, recorder: Option<ExecutionRecorder>) -> 
 }
 fn query_latency() -> PaperLatencyConfig {
     PaperLatencyConfig {
-        orders_query: PaperOperationLatency {
-            entry_ms: 20,
-            response_ms: 40,
-        },
-        balances_query: PaperOperationLatency {
-            entry_ms: 40,
-            response_ms: 40,
-        },
+        orders_query: PaperOperationLatency::fixed(20, 40),
+        balances_query: PaperOperationLatency::fixed(40, 40),
         ..Default::default()
     }
 }
@@ -565,10 +559,7 @@ async fn query_failure_and_invalid_latency_do_not_modify_balances() {
     let v = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 900 }, 0, None),
         PaperLatencyConfig {
-            orders_query: PaperOperationLatency {
-                entry_ms: i64::MAX,
-                response_ms: 0,
-            },
+            orders_query: PaperOperationLatency::fixed(i64::MAX, 0),
             ..Default::default()
         },
     )
@@ -582,10 +573,7 @@ async fn query_failure_and_invalid_latency_do_not_modify_balances() {
         PaperTradingVenue::with_latency(
             engine(PaperClock::Replay { now_ms: 900 }, 0, None),
             PaperLatencyConfig {
-                balances_query: PaperOperationLatency {
-                    entry_ms: -1,
-                    response_ms: 0
-                },
+                balances_query: PaperOperationLatency::fixed(-1, 0),
                 ..Default::default()
             }
         )
@@ -610,7 +598,7 @@ async fn real_market_applies_once_during_query_and_same_ms_sampling_is_after_mar
     .with_max_trade_delay_ms(0)
     .unwrap();
     let mut latency = query_latency();
-    latency.balances_query.entry_ms = 1030 - 1000;
+    latency.balances_query.entry = LatencyDistribution::fixed(1030 - 1000);
     let v = PaperTradingVenue::with_latency(e, latency).unwrap();
     let snapshots = Arc::new(Mutex::new(vec![]));
     let seen = Seen::default();

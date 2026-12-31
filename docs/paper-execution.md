@@ -94,20 +94,54 @@ snapshot以前の内部差分は後から遡及適用せず、板不足として
 
 ## 注文・口座の遅延
 
-`PaperLatencyConfig` のplacement・cancellation・orders_query・balances_queryには
-`PaperOperationLatency { entry_ms, response_ms }` を設定します。全て非負整数、既定0です。
+`PaperLatencyConfig` は`seed`と、placement・cancellation・orders_query・balances_query・
+notification・minute_stall・post_worker_poolの遅延モデルを持ちます。
+placement・cancellation・orders_query・balances_queryには`PaperOperationLatency { entry, response }`を設定します。
+各遅延は`LatencyDistribution`で表現し、`fixed`・`normal`・`shifted_log_normal`・
+重み付き`mixture`を指定できます。既定値は全て0msで、`PaperLatencyConfig::validate`が
+負の値・非有限値・不正な重み・範囲外の確率などを拒否します。
+現物APIの一般的な遅延形状は`PaperLatencyConfig::bitbank_spot_realistic(seed)`で用意しています。
 
-- 発注・取消は要求の最初のpoll時に登録し、entry_ms後に内部取引所へ到着します。
-- 受付・拒否の応答は有効化からresponse_ms後に返ります。
+- 発注・取消は要求の最初のpoll時に登録し、標本化した`entry`遅延後に内部取引所へ到着します。
+- 受付・拒否の応答は有効化と標本化した`response`遅延の後に返ります。
 - 照会は到着時の注文・残高を別々に凍結し、応答時の最新状態へ差し替えません。
 - 注文一覧と残高の採取は原子的ではなく、古い照会結果を通知用キャッシュへ書き戻しません。
-- 約定・取消確定からnotification_ms後に口座へ通知します。公開約定の戦略向け配送より先に届くこともあります。
+- 約定・取消確定から`notification`の遅延後に口座へ通知します。公開約定の戦略向け配送より先に届くこともあります。
+
+乱数は`seed`と独立したストリーム（発注・取消・各照会・通知・ワーカー）・操作回数から
+決定的に派生します（Common Random Numbers）。照会を追加しても発注・取消の乱数列は変化しません。
+同じ`seed`と同じ入力列からは、paper tradingとbacktestで同じ遅延列が再現されます。
+
+### ストール・ワーカー・空取消の早期応答
+
+- `minute_stall`は`None`・`Fixed(MinuteStallWindow)`・`Adaptive(AdaptiveMinuteStallConfig)`から選びます。
+  `MinuteStallWindow`は分内の`start_ms_of_min`から`end_ms_of_min`までを表し、
+  60,000msをまたぐ窓も指定できます。窓に到着した操作は、同じ分の要求で共有する解除時刻まで遅延します。
+  分の判定と解除時刻は取引所時計（`PaperTimeModel`）で計算し、確率と解除揺らぎも同じ分の要求で共有します。
+- `Adaptive`は`DepthStallEstimator`が同じペアの`DepthUpdated`のうち`depth_diff`由来の完全板の
+  更新間隔を観測し、毎分のストール窓をオンラインで推定します。差分更新を一度でも観測した後は
+  全体板の更新を無視します。推定に十分な履歴が貯まるまでは`initial_window`を使います。
+  板更新の到着間隔が一時的に伸びた場合はその分をストール観測として扱い、
+  位相が変わっても新しい観測が優勢になった窓へ推定を更新します。
+- `post_worker_pool`は発注と取消だけが共有するPOSTワーカーの同時実行数を表します。
+  要求は乱数でスロットを選び、使用中なら先行応答の完了時刻と`handover`の遅延だけ到着を遅らせます。
+  注文一覧・残高の照会はGETとして扱い、ワーカーの衝突を共有しません。
+- `cancellation.fast_empty`を設定すると、取消は2段階で進みます。
+  先行チェックが本来の到着より早ければ、対象注文が取消可能に残っていないときだけ
+  `fast_empty`の応答遅延で早期に返し、口座通知は発行しません。対象が残っていれば本来の到着時刻で
+  通常の取消を実行します。先行チェック後、本来の到着までに対象注文が約定した場合も
+  `fast_empty`の応答遅延で返します。早期完了した取消は、同じワーカースロットに後続予約が無い場合に
+  ワーカーの解放時刻を実際の応答時刻へ前倒しします。
+
+実行記録の`paper_latency_model`には`PaperLatencyConfig`全体を保存し、
+`paper_operation_requested`・`paper_operation_effective`には個別操作の標本化した
+`entry_delay_ms`・`response_delay_ms`・`stalled`・`worker_collision`・`fast_empty`を残します。
 
 ### ユーザーイベント（push 通知）と `known_account_snapshot()` の役割分担
 
 Private Stream 相当の push 通知を live trading・paper trading・backtest で共通に扱う場合は、`BotEvent::User(UserEvent)` を使用します。
 
-- **paper trading（`BitbankBotBuilder`）**: `BitbankBotBuilder::with_user_events()`（または `PaperTradingVenue::with_user_events()`）を有効にすると、注文受付（`OrderNew`・`BalanceUpdated`）、約定（`Trade`・`OrderUpdated`・`BalanceUpdated`）、取消確定（`OrderUpdated`・`BalanceUpdated`）を `PaperLatencyConfig::notification_ms` に従って戦略へ配送します。
+- **paper trading（`BitbankBotBuilder`）**: `BitbankBotBuilder::with_user_events()`（または `PaperTradingVenue::with_user_events()`）を有効にすると、注文受付（`OrderNew`・`BalanceUpdated`）、約定（`Trade`・`OrderUpdated`・`BalanceUpdated`）、取消確定（`OrderUpdated`・`BalanceUpdated`）を `PaperLatencyConfig::notification` に従って戦略へ配送します。
 - **backtest（`BotRunner` / `EventRunner`）**: `PaperTradingVenue::with_user_events()` または `OwnedPaperExecution::with_user_events()` を有効にすると、同じ仮想時計・決定性・遅延モデルで `BotEvent::User`（`EventStrategy` では `StrategyEvent::Input(BotEvent::User(..))`）を配送します。
 - **live trading（`BitbankBotBuilder`）**: `BitbankBotBuilder::with_user_events()`（または `BitbankTradingVenue::with_private_stream()`）を有効にすると、`BitbankPrivateStream` を購読して現物の注文・約定・残高通知を同じ `BotEvent::User(UserEvent)` として配送します。通信断・トークン再取得・チャンネル切替・デコード失敗などで通知欠落があり得る場合は `UserEvent::StreamStatus`（`requires_resync() == true`）を送ります。`BitbankBotBuilder::with_auto_account_sync()` を有効にすると公開 WebSocket の購読ペアを自動で REST 照合します。公開購読が空の場合や、同期対象を個別に指定する場合は `BitbankBotBuilder::with_auto_account_sync_pairs(vec!["btc_jpy".into()])` を使います。同期が一過性のエラーや曖昧な in-flight イベントで完了しなかった場合は、Private Stream 接続中に限り待機時間を延ばしながら自動で再試行します。再接続・欠落通知で同期済みペアが失効した場合は、待機をやり直さずに失効したペアから再同期します。バックオフ待機中に対象ペアが別経路の `ensure_synced()` で同期済みになった場合は再取得しません。戦略から照合する場合は `ctx.venue().account_snapshot(pair)` を使います。
 - **Private Stream 認証の予算制御**: 独自の `TradingVenue` ラッパーで共有 QUERY 予算を管理する場合は、内側の venue から得た `PrivateStreamSource` に `with_trading_venue(wrapper.clone())` を適用し、ラッパーの `TradingVenue::private_stream_credentials` で予算を確保してから内側へ委譲します。認証 GET を含む全操作の再試行を予算計上と一致させるには、`BitbankPrivateApiClient::without_http_retries()` で 1 操作を 1 リクエストに固定します。
@@ -115,7 +149,7 @@ Private Stream 相当の push 通知を live trading・paper trading・backtest 
 - **`TradingVenue::balances()`**: 注文一覧が不要なときに口座全体の残高を照会します。live trading では `GET /user/assets` のみを使用し、paper trading と backtest では `PaperLatencyConfig::balances_query` の遅延で内部状態を採取します。実行記録では `balances` 操作として保存されます。
 - **`TradingVenue::open_orders(pair)`**: 指定ペアのアクティブ注文だけを照会します。live trading では `GET /user/spot/active_orders` のみを使用し、`GET /user/assets` は発行しません。paper trading と backtest では `PaperLatencyConfig::orders_query` の遅延で内部状態を採取します。実行記録では `open_orders` 操作として保存されます。取消応答の欠落後に注文が残っているかだけを確認する場合に使います。
 - **共有クォート資産の残高通知**: 複数ペアが同じクォート資産（例: `jpy`）を共有する口座で、スナップショット同期中に他ペア由来の `BalanceUpdated` だけが届いた場合、対象ペアの注文・ベース資産の同期状態は失効させません。REST スナップショットの残高を採用しつつ、その資産を `AccountStateHandle::balances_needing_revalidation()` に記録します。必要な場合は `AccountStateHandle::refresh_balances(&venue)` で `TradingVenue::balances()` だけを1回呼び、注文キャッシュとペアの同期状態を変えずに残高を再確認できます。
-- **`PaperTradingVenue::known_account_snapshot()`**: paper trading 専用の pull 型ローカル口座キャッシュです。`TradingVenue` トレイトや `OwnedPaperExecution` には公開しません。発注・取消の応答（`response_ms`）と約定・取消確定の通知（`notification_ms`）の一貫した prefix を反映するため、遅い先行通知が後続通知も遅らせる場合があります。照会（`account_snapshot`）はこのキャッシュと独立して内部状態を採取します。
+- **`PaperTradingVenue::known_account_snapshot()`**: paper trading 専用の pull 型ローカル口座キャッシュです。`TradingVenue` トレイトや `OwnedPaperExecution` には公開しません。発注・取消の応答（`response`）と約定・取消確定の通知（`notification`）の一貫した prefix を反映するため、遅い先行通知が後続通知も遅らせる場合があります。照会（`account_snapshot`）はこのキャッシュと独立して内部状態を採取します。
 
 push 通知の `UserEvent` は既定では無効であり、REST 照会のみを使う既存戦略には追加のイベント配送や生成コストをかけません。有効時は、未配送の `UserEvent` も `pending_operations` と `unsettled` に計上し、終了時刻や EOF で強制完了させません。また実行記録が有効な場合は `paper_user_event` と `user_event` として保存します。
 取引所で有効化した時点で資金を判定・拘束し、送信中の要求のためのローカル予約はしません。

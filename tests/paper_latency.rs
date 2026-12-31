@@ -50,15 +50,9 @@ fn sell(price: i32) -> DesiredLimitOrder {
 }
 fn latency() -> PaperLatencyConfig {
     PaperLatencyConfig {
-        placement: PaperOperationLatency {
-            entry_ms: 50,
-            response_ms: 50,
-        },
-        cancellation: PaperOperationLatency {
-            entry_ms: 150,
-            response_ms: 50,
-        },
-        notification_ms: 20,
+        placement: PaperOperationLatency::fixed(50, 50),
+        cancellation: PaperCancellationLatency::fixed(150, 50),
+        notification: LatencyDistribution::fixed(20),
         ..Default::default()
     }
 }
@@ -317,15 +311,9 @@ async fn realtime_operations_progress_without_market_input_and_share_handles() {
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Realtime, 0, None),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 5,
-                response_ms: 5,
-            },
-            cancellation: PaperOperationLatency {
-                entry_ms: 5,
-                response_ms: 5,
-            },
-            notification_ms: 0,
+            placement: PaperOperationLatency::fixed(5, 5),
+            cancellation: PaperCancellationLatency::fixed(5, 5),
+            notification: LatencyDistribution::fixed(0),
             ..Default::default()
         },
     )
@@ -389,7 +377,7 @@ fn invalid_latency_is_rejected() {
         PaperTradingVenue::with_latency(
             engine(PaperClock::Replay { now_ms: 0 }, 0, None),
             PaperLatencyConfig {
-                notification_ms: -1,
+                notification: LatencyDistribution::fixed(-1),
                 ..Default::default()
             }
         )
@@ -451,15 +439,9 @@ async fn full_fill_before_cancel_and_duplicate_cancel_never_unlock_twice() {
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 1000 }, 0, None),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 0,
-                response_ms: 0,
-            },
-            cancellation: PaperOperationLatency {
-                entry_ms: 100,
-                response_ms: 20,
-            },
-            notification_ms: 0,
+            placement: PaperOperationLatency::fixed(0, 0),
+            cancellation: PaperCancellationLatency::fixed(100, 20),
+            notification: LatencyDistribution::fixed(0),
             ..Default::default()
         },
     )
@@ -519,10 +501,7 @@ async fn overflow_rejection_does_not_enqueue_or_lock_funds() {
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 1000 }, 0, None),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: i64::MAX,
-                response_ms: 0,
-            },
+            placement: PaperOperationLatency::fixed(i64::MAX, 0),
             ..Default::default()
         },
     )
@@ -657,15 +636,9 @@ async fn response_order_does_not_determine_exchange_activation_order() {
     let venue = PaperTradingVenue::with_latency(
         e,
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 10,
-                response_ms: 300,
-            },
-            cancellation: PaperOperationLatency {
-                entry_ms: 150,
-                response_ms: 20,
-            },
-            notification_ms: 0,
+            placement: PaperOperationLatency::fixed(10, 300),
+            cancellation: PaperCancellationLatency::fixed(150, 20),
+            notification: LatencyDistribution::fixed(0),
             ..Default::default()
         },
     )
@@ -734,14 +707,11 @@ async fn spawned_order_registers_before_clock_advances_for_direct_query() {
     let records = Records::default();
     let recorder =
         ExecutionRecorder::new("spawn-before-clock", serde_json::json!({}), records.clone());
-    let query_latency = PaperOperationLatency {
-        entry_ms: 50,
-        response_ms: 50,
-    };
+    let query_latency = PaperOperationLatency::fixed(50, 50);
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 1000 }, 0, Some(recorder)),
         PaperLatencyConfig {
-            orders_query: query_latency,
+            orders_query: query_latency.clone(),
             balances_query: query_latency,
             ..Default::default()
         },
@@ -852,10 +822,7 @@ async fn derived_market_validation_inherits_strict_or_recovery_mode_after_waits_
             let venue = PaperTradingVenue::with_latency(
                 engine(PaperClock::Replay { now_ms: 1000 }, 0, None),
                 PaperLatencyConfig {
-                    placement: PaperOperationLatency {
-                        entry_ms: 10,
-                        response_ms: 10,
-                    },
+                    placement: PaperOperationLatency::fixed(10, 10),
                     ..Default::default()
                 },
             )
@@ -926,10 +893,7 @@ async fn scheduled_deliveries_respect_capacity_and_preserve_unconsumed_reservati
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 1000 }, 0, None),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 0,
-                response_ms: 100,
-            },
+            placement: PaperOperationLatency::fixed(0, 100),
             ..Default::default()
         },
     )
@@ -960,14 +924,8 @@ async fn delayed_realtime_timer_preserves_response_delay_after_actual_activation
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Realtime, 0, Some(recorder)),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 2,
-                response_ms: 30,
-            },
-            cancellation: PaperOperationLatency {
-                entry_ms: 2,
-                response_ms: 30,
-            },
+            placement: PaperOperationLatency::fixed(2, 30),
+            cancellation: PaperCancellationLatency::fixed(2, 30),
             ..Default::default()
         },
     )
@@ -1038,10 +996,7 @@ async fn emitted_delivery_capacity_includes_queued_external_inputs_without_dropp
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 1000 }, 0, None),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 10,
-                response_ms: 100,
-            },
+            placement: PaperOperationLatency::fixed(10, 100),
             ..Default::default()
         },
     )
@@ -1074,10 +1029,7 @@ async fn failed_derived_market_validation_restores_queued_external_input() {
     let venue = PaperTradingVenue::with_latency(
         engine(PaperClock::Replay { now_ms: 1000 }, 0, None),
         PaperLatencyConfig {
-            placement: PaperOperationLatency {
-                entry_ms: 10,
-                response_ms: 10,
-            },
+            placement: PaperOperationLatency::fixed(10, 10),
             ..Default::default()
         },
     )

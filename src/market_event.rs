@@ -68,6 +68,7 @@ pub struct MarketDepthSnapshot {
     changes: Option<DepthDelta>,
     last_timestamp: i64,
     is_complete: bool,
+    is_diff: bool,
 }
 
 impl MarketDepthSnapshot {
@@ -115,6 +116,7 @@ impl MarketDepthSnapshot {
             changes: None,
             last_timestamp,
             is_complete: true,
+            is_diff: false,
         }
     }
 
@@ -126,6 +128,7 @@ impl MarketDepthSnapshot {
             changes: None,
             last_timestamp: 0,
             is_complete: false,
+            is_diff: false,
         }
     }
 
@@ -149,6 +152,15 @@ impl MarketDepthSnapshot {
     pub fn is_complete(&self) -> bool {
         self.is_complete
     }
+
+    /// 差分更新（depth_diff）から作った板ならtrue。
+    pub fn is_diff(&self) -> bool {
+        self.is_diff
+    }
+
+    pub(crate) fn set_is_diff(&mut self, is_diff: bool) {
+        self.is_diff = is_diff;
+    }
 }
 
 impl PartialEq for MarketDepthSnapshot {
@@ -169,11 +181,15 @@ pub(crate) enum StoredDepth {
         bids: crate::book_units::Levels,
         timestamp: i64,
         complete: bool,
+        #[serde(default)]
+        is_diff: bool,
     },
     Delta {
         levels: Vec<(OrderSide, Price, Quantity)>,
         timestamp: i64,
         complete: bool,
+        #[serde(default)]
+        is_diff: bool,
     },
 }
 impl MarketDepthSnapshot {
@@ -183,6 +199,7 @@ impl MarketDepthSnapshot {
                 levels: levels.to_vec(),
                 timestamp: self.last_timestamp,
                 complete: self.is_complete,
+                is_diff: self.is_diff,
             }
         } else {
             StoredDepth::Full {
@@ -190,6 +207,7 @@ impl MarketDepthSnapshot {
                 bids: self.bids.iter().map(|(&p, &q)| (p, q)).collect(),
                 timestamp: self.last_timestamp,
                 complete: self.is_complete,
+                is_diff: self.is_diff,
             }
         }
     }
@@ -200,15 +218,18 @@ impl MarketDepthSnapshot {
                 bids,
                 timestamp,
                 complete,
+                is_diff,
             } => {
                 let mut result = Self::new(asks, bids, timestamp);
                 result.is_complete = complete;
+                result.is_diff = is_diff;
                 Ok(result)
             }
             StoredDepth::Delta {
                 levels,
                 timestamp,
                 complete,
+                is_diff,
             } => {
                 let previous = previous.ok_or("compiled depth delta without predecessor")?;
                 let mut result = previous.clone();
@@ -230,6 +251,7 @@ impl MarketDepthSnapshot {
                 });
                 result.last_timestamp = timestamp;
                 result.is_complete = complete;
+                result.is_diff = is_diff;
                 Ok(result)
             }
         }
@@ -267,6 +289,7 @@ impl From<&BitbankDepth> for MarketDepthSnapshot {
             changes: depth.changes.clone(),
             last_timestamp: depth.last_timestamp(),
             is_complete: depth.is_complete(),
+            is_diff: false,
         }
     }
 }
@@ -366,5 +389,35 @@ mod tests {
             .map(|(&price, _)| price)
             .collect();
         assert_eq!(asks, (21..=30).map(Price::from).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn diff_flag_survives_storage_and_restore_with_legacy_default() {
+        let mut depth = MarketDepthSnapshot::new(
+            [(110.into(), 1.into())].into(),
+            [(90.into(), 1.into())].into(),
+            100,
+        );
+        assert!(!depth.is_diff());
+        depth.set_is_diff(true);
+        let stored = depth.store(None);
+        let json = serde_json::to_value(&stored).unwrap();
+        let restored: StoredDepth =
+            serde_json::from_value(json.clone()).expect("roundtrip stored depth");
+        let restored = MarketDepthSnapshot::restore(restored, None).unwrap();
+        assert!(restored.is_diff());
+        assert_eq!(restored, depth);
+
+        let mut legacy = json;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(|value| {
+                value.as_object_mut().unwrap().remove("is_diff");
+            });
+        let legacy: StoredDepth = serde_json::from_value(legacy).unwrap();
+        let legacy = MarketDepthSnapshot::restore(legacy, None).unwrap();
+        assert!(!legacy.is_diff());
     }
 }
