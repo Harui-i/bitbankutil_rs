@@ -335,7 +335,7 @@ pub enum UserStreamResyncReason {
     TransportError,
     /// PubNub トークンの再取得。
     TokenRefreshed,
-    /// トークン再取得時に PubNub チャンネルが切り替わり、受信カーソルがリセットされた。
+    /// トークン再取得時に PubNub チャンネルが切り替わり、再接続時のハンドシェイクで受信位置を取り直した。
     ChannelChanged,
     /// ストリームのメッセージまたは応答のデコードに失敗した。
     DecodeFailed,

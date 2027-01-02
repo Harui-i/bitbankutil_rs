@@ -175,7 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-通信断後は直前の受信位置から再試行します。PubNub がトークンを拒否すると、bitbank から再取得して購読を再開します。通信断中に受信できなかった通知がある場合に備え、ローカルで管理する残高や注文は必要に応じて REST API で照合してください。
+通信断・一時的な HTTP エラー・トークン拒否・チャンネル切替からの再接続時は、直前の受信位置を引き継がず `tt=0` のハンドシェイクで接続回復を確認してから購読を再開します。PubNub がトークンを拒否した場合は bitbank から再取得します。再接続中に受信できなかった通知がある場合に備え、ローカルで管理する残高や注文は必要に応じて REST API で照合してください。
 
 live trading・paper trading・backtest の戦略で Private Stream 相当の通知を共通して扱う場合は、`BitbankBotBuilder::with_user_events()`（backtest では `PaperTradingVenue::with_user_events()` / `OwnedPaperExecution::with_user_events()`）を有効にし、`BotEvent::User(UserEvent)` として受け取ります。詳細は [paper trading・backtest ガイド](docs/paper-execution.md) と [オフライン再生ガイド](docs/offline-replay.md) を参照してください。
 

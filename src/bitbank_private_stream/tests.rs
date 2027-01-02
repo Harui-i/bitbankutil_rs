@@ -144,6 +144,79 @@ const AUTH_REFRESH_SAME: &str =
 const AUTH_REFRESH_NEW: &str =
     r#"{"success":1,"data":{"pubnub_channel":"channel-b","pubnub_token":"refreshed-token"}}"#;
 
+#[derive(Clone, Copy)]
+struct ExpectedSubscribe {
+    channel: &'static str,
+    auth: &'static str,
+    tt: &'static str,
+    tr: Option<&'static str>,
+}
+
+type SubscribeResponseScript = Option<(u16, &'static str)>;
+
+fn spawn_pubnub_script(
+    script: Vec<(ExpectedSubscribe, SubscribeResponseScript)>,
+) -> (Url, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        for (expected, response) in script {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut parts = line.split_whitespace();
+            assert_eq!(parts.next(), Some("GET"));
+            let url = Url::parse(&format!("http://example.test{}", parts.next().unwrap())).unwrap();
+            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            let mut mismatches = Vec::new();
+            let expected_path = format!("/v2/subscribe/{SUBSCRIBE_KEY}/{}/0", expected.channel);
+            if url.path() != expected_path {
+                mismatches.push(format!("path {} != {expected_path}", url.path()));
+            }
+            if query.get("uuid").map(|value| value.as_ref()) != Some(expected.channel) {
+                mismatches.push(format!("uuid != {}", expected.channel));
+            }
+            if query.get("auth").map(|value| value.as_ref()) != Some(expected.auth) {
+                mismatches.push(format!("auth != {}", expected.auth));
+            }
+            if query.get("tt").map(|value| value.as_ref()) != Some(expected.tt) {
+                mismatches.push(format!("tt != {}", expected.tt));
+            }
+            if query.get("tr").map(|value| value.as_ref()) != expected.tr {
+                mismatches.push(format!("tr != {:?}", expected.tr));
+            }
+            for line in reader.by_ref().lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            if !mismatches.is_empty() {
+                let body = mismatches.join("; ");
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                panic!("unexpected PubNub request: {body}");
+            }
+            if let Some((status, body)) = response {
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        }
+    });
+    (endpoint, server)
+}
+
 #[tokio::test]
 async fn resumes_after_disconnect_and_token_expiration() {
     check_resubscribe(false).await;
@@ -164,74 +237,63 @@ async fn check_resubscribe(new_channel: bool) {
         ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_FIRST),
         ("GET /v1/user/subscribe HTTP/1.1", None, refresh),
     ]);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    let pubnub_server = std::thread::spawn(move || {
-        let empty = r#"{"t":{"t":"12345","r":7},"m":[]}"#;
-        let messages = r#"{
-            "t":{"t":"67890","r":9},
-            "m":[
-                {"e":1,"d":"signal"},
-                {"d":{"method":"unknown_event","params":[]}},
-                {"d":{"method":"spot_order_invalidation","params":{"order_id":[1,2]}}},
-                {"d":{"method":"margin_payable_update","params":[{"amount":"100"}]}}
-            ]
-        }"#;
-        let initial = ("channel-a", "initial&token", "0", None);
-        let resume = ("channel-a", "initial&token", "12345", Some("7"));
-        let refreshed = if new_channel {
-            ("channel-b", "refreshed-token", "0", None)
-        } else {
-            ("channel-a", "refreshed-token", "12345", Some("7"))
-        };
-        for ((channel, auth, tt, tr), response) in [
-            (initial, Some((200, empty))),
-            (resume, None),
-            (resume, Some((403, ""))),
-            (
-                refreshed,
-                Some((200, if new_channel { empty } else { messages })),
-            ),
+    let empty = r#"{"t":{"t":"12345","r":7},"m":[]}"#;
+    let messages = r#"{
+        "t":{"t":"67890","r":9},
+        "m":[
+            {"e":1,"d":"signal"},
+            {"d":{"method":"unknown_event","params":[]}},
+            {"d":{"method":"spot_order_invalidation","params":{"order_id":[1,2]}}},
+            {"d":{"method":"margin_payable_update","params":[{"amount":"100"}]}}
         ]
-        .into_iter()
-        .chain(new_channel.then_some((
-            ("channel-b", "refreshed-token", "12345", Some("7")),
+    }"#;
+    let initial = ExpectedSubscribe {
+        channel: "channel-a",
+        auth: "initial&token",
+        tt: "0",
+        tr: None,
+    };
+    let long_poll = ExpectedSubscribe {
+        channel: "channel-a",
+        auth: "initial&token",
+        tt: "12345",
+        tr: Some("7"),
+    };
+    let mut script = vec![
+        (initial, Some((200, empty))),
+        (long_poll, None),
+        // 切断後の再購読はカーソルを引き継がず tt=0 のハンドシェイクからやり直す。
+        (initial, Some((403, ""))),
+    ];
+    if new_channel {
+        let refreshed_channel = ExpectedSubscribe {
+            channel: "channel-b",
+            auth: "refreshed-token",
+            tt: "0",
+            tr: None,
+        };
+        script.push((refreshed_channel, Some((200, empty))));
+        script.push((
+            ExpectedSubscribe {
+                channel: "channel-b",
+                auth: "refreshed-token",
+                tt: "12345",
+                tr: Some("7"),
+            },
             Some((200, messages)),
-        ))) {
-            let (socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let mut parts = line.split_whitespace();
-            assert_eq!(parts.next(), Some("GET"));
-            let url = Url::parse(&format!("http://example.test{}", parts.next().unwrap())).unwrap();
-            assert_eq!(
-                url.path(),
-                format!("/v2/subscribe/{SUBSCRIBE_KEY}/{channel}/0")
-            );
-            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
-            assert_eq!(query["uuid"], channel);
-            assert_eq!(query["auth"], auth);
-            assert_eq!(query["tt"], tt);
-            assert_eq!(query.get("tr").map(|value| value.as_ref()), tr);
-            for line in reader.by_ref().lines() {
-                if line.unwrap().is_empty() {
-                    break;
-                }
-            }
-            if let Some((status, body)) = response {
-                write!(
-                    reader.get_mut(),
-                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-        }
-    });
+        ));
+    } else {
+        script.push((
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "refreshed-token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, messages)),
+        ));
+    }
+    let (endpoint, pubnub_server) = spawn_pubnub_script(script);
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut stream = BitbankPrivateStream::connect_to(&private_api, endpoint)
@@ -250,6 +312,237 @@ async fn check_resubscribe(new_channel: bool) {
             BitbankPrivateEvent::MarginPayableUpdate(items) if items[0].amount == "100"
         ));
         assert_eq!(stream.cursor.as_ref().unwrap().timetoken, "67890");
+        stream.close();
+    })
+    .await
+    .unwrap();
+    auth_server.join().unwrap();
+    pubnub_server.join().unwrap();
+}
+
+#[tokio::test]
+async fn auth_failure_recovers_with_zero_timetoken_handshake_then_long_polls() {
+    let (private_api, auth_server) = serve([
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_FIRST),
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_REFRESH_SAME),
+    ]);
+    let initial_handshake = r#"{"t":{"t":"100","r":1},"m":[]}"#;
+    let recovered_handshake = r#"{"t":{"t":"200","r":2},"m":[]}"#;
+    let event = r#"{
+        "t":{"t":"300","r":3},
+        "m":[{"d":{"method":"margin_payable_update","params":[{"amount":"42"}]}}]
+    }"#;
+    let (endpoint, pubnub_server) = spawn_pubnub_script(vec![
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, initial_handshake)),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "100",
+                tr: Some("1"),
+            },
+            Some((401, "")),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "refreshed-token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, recovered_handshake)),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "refreshed-token",
+                tt: "200",
+                tr: Some("2"),
+            },
+            Some((200, event)),
+        ),
+    ]);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = BitbankPrivateStream::connect_to(&private_api, endpoint)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next_update(async |_| true).await.unwrap(),
+            PrivateStreamUpdate::Recovered {
+                reason: UserStreamResyncReason::TokenRefreshed
+            }
+        ));
+        assert_eq!(stream.cursor.as_ref().unwrap().timetoken, "200");
+        assert!(matches!(
+            stream.next_update(async |_| true).await.unwrap(),
+            PrivateStreamUpdate::Event(BitbankPrivateEvent::MarginPayableUpdate(items))
+                if items[0].amount == "42"
+        ));
+        stream.close();
+    })
+    .await
+    .unwrap();
+    auth_server.join().unwrap();
+    pubnub_server.join().unwrap();
+}
+
+async fn check_transient_failure_recovery(failure: SubscribeResponseScript) {
+    let (private_api, auth_server) = serve([("GET /v1/user/subscribe HTTP/1.1", None, AUTH_FIRST)]);
+    let initial_handshake = r#"{"t":{"t":"100","r":1},"m":[]}"#;
+    let recovered_handshake = r#"{"t":{"t":"200","r":2},"m":[]}"#;
+    let event = r#"{
+        "t":{"t":"300","r":3},
+        "m":[{"d":{"method":"margin_payable_update","params":[{"amount":"42"}]}}]
+    }"#;
+    let (endpoint, pubnub_server) = spawn_pubnub_script(vec![
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, initial_handshake)),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "100",
+                tr: Some("1"),
+            },
+            failure,
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, recovered_handshake)),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "200",
+                tr: Some("2"),
+            },
+            Some((200, event)),
+        ),
+    ]);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = BitbankPrivateStream::connect_to(&private_api, endpoint)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next_update(async |_| true).await.unwrap(),
+            PrivateStreamUpdate::Recovered {
+                reason: UserStreamResyncReason::TransportError
+            }
+        ));
+        assert_eq!(stream.cursor.as_ref().unwrap().timetoken, "200");
+        assert!(matches!(
+            stream.next_update(async |_| true).await.unwrap(),
+            PrivateStreamUpdate::Event(BitbankPrivateEvent::MarginPayableUpdate(items))
+                if items[0].amount == "42"
+        ));
+        stream.close();
+    })
+    .await
+    .unwrap();
+    auth_server.join().unwrap();
+    pubnub_server.join().unwrap();
+}
+
+#[tokio::test]
+async fn transient_http_failure_recovers_with_zero_timetoken_handshake_then_long_polls() {
+    check_transient_failure_recovery(Some((503, ""))).await;
+}
+
+#[tokio::test]
+async fn transport_failure_recovers_with_zero_timetoken_handshake_then_long_polls() {
+    check_transient_failure_recovery(None).await;
+}
+
+#[tokio::test]
+async fn channel_change_recovers_with_zero_timetoken_handshake_then_long_polls() {
+    let (private_api, auth_server) = serve([
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_FIRST),
+        ("GET /v1/user/subscribe HTTP/1.1", None, AUTH_REFRESH_NEW),
+    ]);
+    let initial_handshake = r#"{"t":{"t":"100","r":1},"m":[]}"#;
+    let recovered_handshake = r#"{"t":{"t":"200","r":2},"m":[]}"#;
+    let event = r#"{
+        "t":{"t":"300","r":3},
+        "m":[{"d":{"method":"margin_payable_update","params":[{"amount":"42"}]}}]
+    }"#;
+    let (endpoint, pubnub_server) = spawn_pubnub_script(vec![
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, initial_handshake)),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-a",
+                auth: "initial&token",
+                tt: "100",
+                tr: Some("1"),
+            },
+            Some((403, "")),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-b",
+                auth: "refreshed-token",
+                tt: "0",
+                tr: None,
+            },
+            Some((200, recovered_handshake)),
+        ),
+        (
+            ExpectedSubscribe {
+                channel: "channel-b",
+                auth: "refreshed-token",
+                tt: "200",
+                tr: Some("2"),
+            },
+            Some((200, event)),
+        ),
+    ]);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = BitbankPrivateStream::connect_to(&private_api, endpoint)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next_update(async |_| true).await.unwrap(),
+            PrivateStreamUpdate::Recovered {
+                reason: UserStreamResyncReason::ChannelChanged
+            }
+        ));
+        assert_eq!(stream.cursor.as_ref().unwrap().timetoken, "200");
+        assert!(matches!(
+            stream.next_update(async |_| true).await.unwrap(),
+            PrivateStreamUpdate::Event(BitbankPrivateEvent::MarginPayableUpdate(items))
+                if items[0].amount == "42"
+        ));
         stream.close();
     })
     .await
