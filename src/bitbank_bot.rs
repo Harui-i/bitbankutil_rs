@@ -2300,10 +2300,10 @@ mod tests {
             let expected = [
                 ("token-1", "0", None, 200, empty),
                 ("token-1", "100", Some("1"), 503, ""),
-                ("token-1", "100", Some("1"), 403, ""),
-                // 同一チャンネルで復旧するためカーソル（tt=100, tr=1）を維持したまま再購読する。
-                ("rejected-token", "100", Some("1"), 401, ""),
-                ("token-2", "100", Some("1"), 200, recovered_batch),
+                // 切断を通知した後の再購読はカーソルを引き継がず tt=0 のハンドシェイクで行う。
+                ("token-1", "0", None, 403, ""),
+                ("rejected-token", "0", None, 401, ""),
+                ("token-2", "0", None, 200, recovered_batch),
             ];
             for (expected_auth, expected_tt, expected_tr, status, body) in expected {
                 let (socket, _) = listener.accept().unwrap();

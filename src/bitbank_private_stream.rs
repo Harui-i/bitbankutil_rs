@@ -260,13 +260,14 @@ impl BitbankPrivateStream {
         Ok(stream)
     }
 
-    /// 次の通知を待つ。通信断・一時的な HTTP エラー時は最後の位置から再試行する。
+    /// 次の通知を待つ。通信断・一時的な HTTP エラー時は接続回復を確認してから再試行する。
     /// トークンを拒否された場合は最大3回まで再取得し、2回目以降は待機時間を延ばす。
-    /// 同じチャンネルなら受信位置を引き継ぐ。
+    /// 切断・トークン再取得・チャンネル切替からの再接続では、直前の受信位置を引き継がず
+    /// `tt=0` のハンドシェイクで新しいカーソルを取得してから購読を再開する。
     /// 通知のデコードに失敗した場合はその通知のエラーを返し、次回は後続の通知を読む。
     ///
-    /// 通信断中の通知が PubNub の保持範囲を超えることがある。残高や注文をローカルで
-    /// 管理する場合は、必要に応じて REST API で最新の状態と照合する。
+    /// 再接続中の通知は取りこぼすことがある。残高や注文をローカルで管理する場合は、
+    /// 必要に応じて REST API で最新の状態と照合する。
     pub async fn next_event(&mut self) -> Result<BitbankPrivateEvent, BitbankPrivateStreamError> {
         loop {
             match self.next_update(async |_| true).await? {
@@ -325,6 +326,8 @@ impl BitbankPrivateStream {
                 }
                 Err(error) if is_auth_error(error) => {
                     self.rejected_token = Some(error);
+                    // 切断を通知した後の再購読は tt=0 のハンドシェイクで接続回復を確認する。
+                    self.cursor = None;
                     if let Some(notify) = on_disconnect.take()
                         && !notify(UserStreamResyncReason::AuthFailed).await
                     {
@@ -340,6 +343,8 @@ impl BitbankPrivateStream {
                         action = "retry_subscribe"
                     );
                     had_transport_retry = true;
+                    // 切断を通知した後の再購読は tt=0 のハンドシェイクで接続回復を確認する。
+                    self.cursor = None;
                     if let Some(notify) = on_disconnect.take()
                         && !notify(UserStreamResyncReason::TransportError).await
                     {
